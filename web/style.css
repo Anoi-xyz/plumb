@@ -117,52 +117,43 @@ body {
   }
 }
 
-.app-container {
+.app-container,
+.app-layout {
   position: relative;
   z-index: 1;
-  max-width: 520px;
+  max-width: 1440px;
   margin: 0 auto;
-  padding: max(18px, env(safe-area-inset-top)) 16px 40px;
+  padding: max(16px, env(safe-area-inset-top)) 24px 30px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-}
-
-/* Spacer helper */
-.sp {
-  flex: 1;
-}
-
-/* Thin Divider */
-.sep {
-  height: 1px;
-  background: var(--hair);
-  margin: 16px 0;
-  border: none;
-  width: 100%;
-}
-
-.lab {
-  font-size: 12px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--mut);
-  display: block;
+  min-height: 100vh;
 }
 
 /* =========================================================
-   Header Component
+   Top Bar Component (Desktop: Logo + Home link on left, Wallet on right)
    ========================================================= */
 
+.top-bar,
 .app-header {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
   border-radius: 18px;
+  flex-shrink: 0;
 }
 
+.top-bar-left,
 .header-branding {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.top-bar-right,
+.header-actions {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -202,10 +193,39 @@ body {
   color: var(--aqua);
 }
 
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+/* Helper utilities */
+.sp {
+  flex: 1;
+}
+
+.w-100 {
+  width: 100%;
+}
+
+.text-aqua {
+  color: var(--aqua) !important;
+}
+
+.text-highlight {
+  color: #ffd37a !important;
+}
+
+/* Thin Divider */
+.sep {
+  height: 1px;
+  background: var(--hair);
+  margin: 16px 0;
+  border: none;
+  width: 100%;
+}
+
+.lab {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--mut);
+  display: block;
 }
 
 /* =========================================================
@@ -339,6 +359,229 @@ body {
 
 .card {
   padding: 20px;
+}
+
+/* =========================================================
+   Desktop Three-Column Layout (981px and wider)
+   No page scroll at normal zoom
+   ========================================================= */
+
+.layout-3col {
+  display: grid;
+  grid-template-columns: 280px minmax(360px, 1fr) 300px;
+  gap: 16px;
+  align-items: start;
+  width: 100%;
+  flex: 1;
+}
+
+/* Left Panel: Setup */
+.panel-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.panel-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin-bottom: 2px;
+}
+
+/* Mode Cards */
+.mode-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.mode-card {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--hair);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  user-select: none;
+}
+
+.mode-card:hover:not(.disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--edge);
+  transform: translateY(-1px);
+}
+
+.mode-card.active {
+  background: rgba(125, 223, 208, 0.12);
+  border-color: var(--aqua);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.mode-card.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.mode-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+
+.mode-card-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.mode-card.active .mode-card-title {
+  color: var(--aqua);
+}
+
+.mode-card-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--hair);
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.mode-card-badge.onchain-badge {
+  color: #ffd37a;
+  border-color: rgba(255, 211, 122, 0.35);
+  background: rgba(255, 211, 122, 0.1);
+}
+
+.mode-card-desc {
+  font-size: 12px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+
+.setup-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.setup-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Center Stage: Play */
+.stage-play {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px;
+}
+
+.stage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.turn-title {
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.stage-footer {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  margin-top: 4px;
+}
+
+/* Right Panel: Info Cards */
+.panel-info {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.info-card {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.info-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--hair);
+  padding-bottom: 8px;
+}
+
+.info-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.chip-sm {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.info-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.info-data-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.info-data-label {
+  color: var(--mut);
+  font-size: 12px;
+}
+
+.info-data-val {
+  color: var(--ink);
+  font-weight: 500;
+  text-align: right;
+}
+
+.info-data-val.mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.info-card-footer {
+  margin-top: 4px;
+}
+
+.session-notice {
+  margin-top: 6px;
+  line-height: 1.4;
 }
 
 /* Mode Segmented Control */
@@ -701,6 +944,8 @@ select.dropdown option {
   flex-direction: column;
   align-items: center;
   width: 100%;
+  max-width: 580px;
+  margin: 0 auto;
 }
 
 .column-pickers {
@@ -747,6 +992,7 @@ select.dropdown option {
   gap: 8px;
   width: 100%;
   aspect-ratio: 7 / 6;
+  max-height: min(65vh, 520px);
   cursor: pointer;
   user-select: none;
   position: relative;
@@ -1270,17 +1516,59 @@ a.wallet-item,
 }
 
 /* =========================================================
-   Mobile Responsiveness (Phone Width <= 480px, down to 360px)
+   Responsive Breakpoints & Mobile Layout
+   980px and narrower: single column, board first,
+   then Setup, Verification and Ranked below it.
    ========================================================= */
 
+@media (max-width: 980px) {
+  .app-layout {
+    padding: max(14px, env(safe-area-inset-top)) 16px 36px;
+    gap: 12px;
+    min-height: auto;
+  }
+
+  .layout-3col {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: 100%;
+  }
+
+  /* Board first */
+  .stage-play {
+    order: 1;
+    width: 100%;
+  }
+
+  /* Setup second */
+  .panel-setup {
+    order: 2;
+    width: 100%;
+  }
+
+  /* Info cards (Verification, Ranked, Game) third */
+  .panel-info {
+    order: 3;
+    width: 100%;
+  }
+
+  .board-frame {
+    max-height: none;
+  }
+}
+
+/* Phone widths <= 480px down to 360px */
 @media (max-width: 480px) {
-  .app-container {
+  .app-container,
+  .app-layout {
     padding: max(12px, env(safe-area-inset-top)) 10px 30px;
     gap: 10px;
   }
 
+  .top-bar,
   .app-header {
-    padding: 8px 10px;
+    padding: 8px 12px;
   }
 
   .logo {
@@ -1319,12 +1607,25 @@ a.wallet-item,
 }
 
 @media (max-width: 360px) {
-  .app-container {
+  .app-container,
+  .app-layout {
     padding: 8px 6px 20px;
   }
 
   .card {
     padding: 12px 10px;
+  }
+
+  .mode-card {
+    padding: 10px 10px;
+  }
+
+  .mode-card-title {
+    font-size: 13px;
+  }
+
+  .mode-card-desc {
+    font-size: 11px;
   }
 
   .seg button {
