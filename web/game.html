@@ -153,6 +153,16 @@
           <div class="board-frame" id="boardFrame">
             <!-- Cells generated dynamically (row 5 at top, row 0 at bottom) -->
           </div>
+
+          <!-- Board Lock Overlay for Ranked mode when no active game -->
+          <div class="board-lock-overlay" id="boardLockOverlay" style="display:none">
+            <div class="board-lock-card glass">
+              <div class="lock-icon">🔒</div>
+              <div class="lock-title">Ranked Game Required</div>
+              <p class="lock-desc">Start or resume a ranked game on X Layer to play.</p>
+              <button id="btnLockStartRanked" class="pill pri">Pay & Start</button>
+            </div>
+          </div>
         </div>
 
         <!-- Dynamic Live Verification Banner (Mirrors right panel verification & keeps badgeSource updated) -->
@@ -175,7 +185,7 @@
           <div class="info-card-body">
             <div class="info-data-row">
               <span class="info-data-label">Last Move:</span>
-              <span class="info-data-val mono" id="verifyLastMove">Col 4 · Player A</span>
+              <span class="info-data-val mono" id="verifyLastMove">—</span>
             </div>
             <div class="info-data-row">
               <span class="info-data-label">Circuit Verdict:</span>
@@ -242,11 +252,21 @@
             <div class="bot-timeout-bar" id="botTimeoutBar" style="display:none">
               <span id="botTimeoutMsg" class="timeout-msg">⚠️ Bot has taken longer than usual.</span>
               <button id="btnClaimBotRefund" class="btn btn-warning" style="display:none">Claim 100% Refund (Timeout)</button>
+              <button id="btnRefreshGame" class="pill" style="display:none; font-size:12px; padding:4px 10px; margin-top:6px;">Refresh game</button>
             </div>
 
             <!-- Session Key & Stipend Notice -->
             <div class="session-notice">
-              <small class="text-muted">Moves use an in-browser session key — no wallet signature prompt per move.</small>
+              <div class="info-data-row" style="margin-bottom:4px;">
+                <span class="info-data-label">Game Key:</span>
+                <span class="info-data-val mono" id="sessionKeyAddrDisplay">—</span>
+              </div>
+              <div class="info-data-row" style="margin-bottom:6px;">
+                <span class="info-data-label">Gas Allowance:</span>
+                <span class="info-data-val mono text-aqua" id="sessionKeyBalanceDisplay">—</span>
+              </div>
+              <button id="btnSweepGas" class="pill w-100" style="display:none; margin-bottom:8px; font-size:12px; padding:6px 12px;">Sweep Remaining Gas</button>
+              <small class="text-muted" style="display:block; line-height:1.4;">Key stored locally in browser; holds small gas allowance only.</small>
             </div>
           </div>
           <div class="info-card-footer">
@@ -337,7 +357,9 @@
         </div>
         <div class="modal-section">
           <div class="ranked-fee-breakdown">
-            <div class="fee-row"><span>Ranked fee:</span> <b id="modalFeeAmt">0.005 OKB</b></div>
+            <div class="fee-row"><span>Entry fee:</span> <b id="modalFeeAmt">0.005 OKB</b></div>
+            <div class="fee-row"><span>Gas allowance for in-browser moves:</span> <b id="modalGasAllowanceAmt">0.005 OKB (stays in your game key, not a fee)</b></div>
+            <div class="fee-row fee-row-total"><span>Total:</span> <b id="modalTotalAmt" class="text-aqua">0.010 OKB</b></div>
             <div class="fee-row"><span>→ Weekly prize pool:</span> <b>60%</b></div>
             <div class="fee-row"><span>→ Project treasury:</span> <b>40%</b></div>
             <div class="fee-row"><span>Est. move gas:</span> <b>~3.45M gas</b></div>
@@ -409,6 +431,86 @@
       <div class="modal-footer">
         <button class="pill" id="btnCancelDisconnect">Cancel</button>
         <button class="btn btn-warning" id="btnConfirmDisconnect">Disconnect Anyway</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Insufficient Gas in Session Key Modal -->
+  <div class="modal-backdrop" id="insufficientGasModal">
+    <div class="modal-card glass">
+      <div class="modal-header">
+        <h3 class="modal-title">⚠️ Insufficient Gas in Game Key</h3>
+        <button class="btn-close" id="btnCloseGasModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p>Your in-browser game key has insufficient OKB to pay gas for this move.</p>
+        <div class="ranked-fee-breakdown" style="margin: 12px 0;">
+          <div class="fee-row"><span>Estimated move gas cost:</span> <b id="gasCostNeeded">~0.0008 OKB</b></div>
+          <div class="fee-row"><span>Game key balance:</span> <b id="gasCurrentBal" class="text-aqua">0.0000 OKB</b></div>
+        </div>
+        <p class="text-muted" style="font-size:13px; line-height:1.4;">
+          Choose how you would like to proceed with this move:
+        </p>
+        <div class="insufficient-gas-choices">
+          <button id="btnAddGasToKey" class="pill pri w-100">Add gas to the game key</button>
+          <button id="btnSignMoveWithWallet" class="pill w-100">Sign this move with my wallet</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Active Game Warning Modal (New Game clicked while active) -->
+  <div class="modal-backdrop" id="activeGameWarningModal">
+    <div class="modal-card glass">
+      <div class="modal-header">
+        <h3 class="modal-title">⚠️ Active Game In Progress</h3>
+        <button class="btn-close" id="btnCloseActiveGameWarning">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p>You have an active game. Resume it, or pay again for a new one.</p>
+        <p class="text-muted" style="margin-top:8px; font-size:13px;">
+          Active Game ID: <b id="activeWarningGameId">#—</b>
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="pill pri" id="btnResumeActiveGame">Resume Game</button>
+        <button class="pill" id="btnPayNewRankedAnyway">Pay for New Game</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multiple Active Games Picker Modal -->
+  <div class="modal-backdrop" id="resumePickerModal">
+    <div class="modal-card glass">
+      <div class="modal-header">
+        <h3 class="modal-title">Resume Active Game</h3>
+        <button class="btn-close" id="btnCloseResumePicker">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p>You have multiple active ranked games on-chain. Select one to resume:</p>
+        <div class="active-games-list" id="resumeGamesList">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Leave During Active Game Notice Modal -->
+  <div class="modal-backdrop" id="navNoticeModal">
+    <div class="modal-card glass">
+      <div class="modal-header">
+        <h3 class="modal-title">ℹ️ Game Saved On-Chain</h3>
+        <button class="btn-close" id="btnCloseNavNotice">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p>Your active game stays on-chain and can be resumed anytime from the game page.</p>
+        <p class="text-muted" style="margin-top:8px; font-size:13px;">
+          Your session key remains stored in this browser for game #<span id="navNoticeGameId">—</span>.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="pill" id="btnStayInGame">Stay and Play</button>
+        <button class="pill pri" id="btnConfirmLeave">Go to Home</button>
       </div>
     </div>
   </div>
@@ -516,21 +618,6 @@
             }
           }
         }).observe(badgeSource, { childList: true, characterData: true, subtree: true });
-      }
-
-      // Listen for clicks on column pickers / board to update last move display
-      const colPickers = document.getElementById('columnPickers');
-      if (colPickers) {
-        colPickers.addEventListener('click', (e) => {
-          const btn = e.target.closest('.col-picker');
-          if (!btn) return;
-          const col = parseInt(btn.dataset.col, 10) + 1;
-          if (verifyLastMove) {
-            verifyLastMove.textContent = `Col ${col} · Human Move`;
-          }
-          if (verifyVerdict) verifyVerdict.textContent = 'Valid Move';
-          if (circuitVerdictBadge) circuitVerdictBadge.textContent = 'Valid';
-        });
       }
     })();
   </script>

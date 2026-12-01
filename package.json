@@ -5,13 +5,14 @@
   "scripts": {
     "start": "node serve.js",
     "build:abi": "npx tsx scripts/generate_abi.ts",
-    "test": "node test/test_subblocks.ts && node test/test_ui_logic.ts && node test/test_bot.ts && node test/test_wallet_picker.ts && node test/test_abi_and_preflight.ts",
+    "test": "node test/test_subblocks.ts && node test/test_ui_logic.ts && node test/test_bot.ts && node test/test_wallet_picker.ts && node test/test_abi_and_preflight.ts && node test/test_operator_board.ts && node test/test_ranked_session.ts",
     "test:subblocks": "node test/test_subblocks.ts",
     "test:random-games": "node test/test_random_games.ts",
     "test:bot": "node test/test_bot.ts",
     "test:ui": "node test/test_ui_logic.ts",
     "test:wallet": "node test/test_wallet_picker.ts",
     "test:abi": "node test/test_abi_and_preflight.ts",
+    "test:ranked": "node test/test_ranked_session.ts",
     "test:onchain": "node test/test_onchain_eval.ts"
   },
   "devDependencies": {

@@ -629,6 +629,6 @@ async function runTests() {
 }
 
 runTests().catch(err => {
-  console.error('TEST FAILED:', err);
+  process.stderr.write(`TEST FAILED: ${err.stack || err}\n`);
   process.exit(1);
 });

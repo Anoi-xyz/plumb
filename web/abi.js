@@ -12,6 +12,8 @@ export const SELECTORS = Object.freeze({
   claimPrize:      '0xe67194d2',      // claimPrize(uint64) -> 0xe67194d2
   botOperator:     '0xbd15b9c1',     // botOperator() -> 0xbd15b9c1
   rankedFee:       '0x2bc2d0e8',       // rankedFee() -> 0x2bc2d0e8
+  gameCount:       '0x4d1975b4',       // gameCount() -> 0x4d1975b4
+  getBoard:        '0x45e09e54',        // getBoard(uint256) -> 0x4386b0aa
   games:           '0x117a5b90',           // games(uint256) -> 0x117a5b90
   processor:       '0xce1b1d43',       // processor() -> 0xce1b1d43
   circuitId:       '0x030c9d5c',       // circuitId() -> 0x030c9d5c
@@ -57,6 +59,10 @@ export function encodeClaimPrize(week) {
 
 export function encodeGames(gameId) {
   return SELECTORS.games + encodeUint256(gameId);
+}
+
+export function encodeGetBoard(gameId) {
+  return SELECTORS.getBoard + encodeUint256(gameId);
 }
 
 export function decodeRevertReason(dataOrError) {

@@ -117,6 +117,8 @@ async function runTests() {
     botOperator:     '0xbd15b9c1',
     rankedFee:       '0x2bc2d0e8',
     games:           '0x117a5b90',
+    gameCount:       '0x4d1975b4',
+    getBoard:        '0x45e09e54',
   };
 
   for (const [name, expectedHex] of Object.entries(expectedSelectors)) {

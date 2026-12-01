@@ -1,16 +1,9 @@
 // bot/operator.ts
 // TapeFour Bot Operator Service
-// Watches for MovePlayed events (human turn) on the TapeFour ranked contract,
-// computes the bot move with minimax, and submits playBotMove.
+// State-driven ranked bot operator: scans game state on-chain, computes moves,
+// simulates execution, and submits playBotMove with nonce tracking and gas margins.
 //
-// Key read from BOT_OPERATOR_KEY in .env — NEVER committed.
-// This key is a throwaway key; it cannot withdraw player funds (the contract
-// has no such function).
-//
-// Trust assumption (documented in PHASE3-RESULTS.md):
-//   The operator chooses which column to play.  The on-chain circuit still
-//   verifies legality, so the operator cannot cheat on rules, only on bot
-//   strength.
+// Key read from BOT_OPERATOR_KEY in .env — NEVER committed or logged.
 //
 // Usage:
 //   npx tsx bot/operator.ts [--dry-run]
@@ -53,8 +46,11 @@ if (!CONTRACT_ADDR && existsSync(join(__dirname, '../deployments.json'))) {
 
 const DIFFICULTY      = (process.env.BOT_DIFFICULTY  ?? env.BOT_DIFFICULTY  ?? 'medium') as Difficulty;
 
-// Rate limiting: max 1 bot move per N ms to avoid spamming the RPC
-const MIN_MOVE_INTERVAL_MS = 500;
+// Scan parameters
+const SCAN_INTERVAL_MS = 3000;
+const HEARTBEAT_INTERVAL_MS = 30000;
+const MAX_SCAN_DEPTH = 200n;
+const BASE_SAFETY_GAS = 4500000n; // ~3.5M required by TapeOut circuit eval + margin
 
 if (!OPERATOR_KEY) {
   console.error('[operator] ERROR: BOT_OPERATOR_KEY not set in .env');
@@ -81,6 +77,7 @@ const wal = createWalletClient({ account, chain: chain as any, transport: http(R
 const ABI = parseAbi([
   'event MovePlayed(uint256 indexed gameId, uint8 col, uint8 turn, uint256 newBoard)',
   'event GameEnded(uint256 indexed gameId, uint8 status, address winner)',
+  'function gameCount() view returns (uint256)',
   'function games(uint256) view returns (address human, address sessionKey, uint256 board, uint8 turn, uint8 status, uint64 lastMoveAt, uint64 fee)',
   'function playBotMove(uint256 gameId, uint8 col) nonpayable',
   'function botOperator() view returns (address)',
@@ -92,89 +89,214 @@ function log(msg: string) {
   console.log(`[${new Date().toISOString()}] [operator] ${msg}`);
 }
 
-// ---- Active game tracking --------------------------------------------------
-// Map gameId → processing flag (prevent double-submission)
+// ---- State tracking --------------------------------------------------------
+// Set of gameIds currently being processed or waiting for receipt
 const inFlight = new Set<bigint>();
-let lastMoveAt = 0;
+// Games known to be active that we track persistently across scans
+const trackedGames = new Set<bigint>();
+
+// Mutex to serialize state scans and prevent race conditions
+let isScanning = false;
+let lastHeartbeatAt = 0;
 
 // ---- Process a bot move for a game -----------------------------------------
-async function processBotMove(gameId: bigint): Promise<void> {
+export async function processBotMove(gameId: bigint): Promise<void> {
   if (inFlight.has(gameId)) {
     log(`Game ${gameId}: already in flight, skipping`);
     return;
   }
   inFlight.add(gameId);
 
-  // Rate limiting
-  const now = Date.now();
-  const wait = MIN_MOVE_INTERVAL_MS - (now - lastMoveAt);
-  if (wait > 0) await new Promise(r => setTimeout(r, wait));
-  lastMoveAt = Date.now();
-
   try {
-    // Read game state from chain
+    // 1. Read fresh game state from chain
     const g = await pub.readContract({
       address: CONTRACT_ADDR as `0x${string}`,
       abi: ABI,
       functionName: 'games',
       args: [gameId],
-    }) as readonly [string, string, bigint, number, number, bigint, bigint, bigint];
+    }) as readonly [string, string, bigint, number, number, bigint, bigint];
 
-    const [, , board, turn, status] = g;
+    const [human, , board, turn, status] = g;
 
     if (status !== 0) {
       log(`Game ${gameId}: status=${status} (not active), skipping`);
+      trackedGames.delete(gameId);
       return;
     }
     if (turn !== 1) {
       log(`Game ${gameId}: turn=${turn} (not bot turn), skipping`);
+      // Keep in trackedGames so we notice when human moves
+      trackedGames.add(gameId);
       return;
     }
 
+    trackedGames.add(gameId);
+    log(`Game ${gameId}: found bot turn (human=${human})`);
+
+    // 2. Decode packed board layout
+    // Contract packed representation:
+    // boardA = board & BOARD_MASK (human = player 0)
+    // boardB = (board >> 42) & BOARD_MASK (bot = player 1)
     const boardA = board & BOARD_MASK;
     const boardB = (board >> 42n) & BOARD_MASK;
 
-    log(`Game ${gameId}: computing bot move (difficulty=${DIFFICULTY})`);
+    // 3. Compute bot move using minimax engine
+    log(`Game ${gameId}: computing bot move from board (difficulty=${DIFFICULTY})`);
     const col = selectBotMove(boardA, boardB, 1 /* bot is player B */, DIFFICULTY);
     log(`Game ${gameId}: bot chose col=${col}`);
 
     if (DRY_RUN) {
-      log(`[DRY RUN] Game ${gameId}: would call playBotMove(gameId=${gameId}, col=${col}). Skipping transaction.`);
+      log(`[DRY-RUN] Game ${gameId}: would simulate and call playBotMove(gameId=${gameId}, col=${col}). Skipping transaction.`);
       return;
     }
 
-    // Submit the move
+    // 4. Preflight simulation with eth_call
+    log(`Game ${gameId}: simulating playBotMove(gameId=${gameId}, col=${col}) from ${account.address}`);
+    try {
+      await pub.simulateContract({
+        address: CONTRACT_ADDR as `0x${string}`,
+        abi: ABI,
+        functionName: 'playBotMove',
+        args: [gameId, col],
+        account: account.address,
+      });
+    } catch (simErr: any) {
+      const reason = simErr?.shortMessage || simErr?.message || String(simErr);
+      log(`Game ${gameId}: simulation reverted: ${reason}. Skipping.`);
+      return;
+    }
+
+    // 5. Estimate gas with safety margin
+    let gasLimit: bigint = BASE_SAFETY_GAS;
+    try {
+      const estimated = await pub.estimateContractGas({
+        address: CONTRACT_ADDR as `0x${string}`,
+        abi: ABI,
+        functionName: 'playBotMove',
+        args: [gameId, col],
+        account: account.address,
+      });
+      // Add 25% safety buffer above RPC estimate
+      const buffered = (estimated * 125n) / 100n;
+      gasLimit = buffered > BASE_SAFETY_GAS ? buffered : BASE_SAFETY_GAS;
+      log(`Game ${gameId}: estimated gas=${estimated}, using gasLimit=${gasLimit}`);
+    } catch (gasErr) {
+      log(`Game ${gameId}: estimateContractGas failed, falling back to default gasLimit=${gasLimit}`);
+    }
+
+    // 6. Submit transaction with fresh nonce
+    let nonce: number | undefined;
+    try {
+      nonce = await pub.getTransactionCount({
+        address: account.address,
+        blockTag: 'pending',
+      });
+    } catch (nonceErr) {
+      log(`Game ${gameId}: warning: failed to get pending nonce (${nonceErr}), letting viem manage nonce`);
+    }
+
+    log(`Game ${gameId}: sending playBotMove tx (nonce=${nonce ?? 'auto'}, gasLimit=${gasLimit})...`);
     const hash = await wal.writeContract({
       address: CONTRACT_ADDR as `0x${string}`,
       abi: ABI,
       functionName: 'playBotMove',
       args: [gameId, col],
+      gas: gasLimit,
+      ...(nonce !== undefined ? { nonce } : {}),
     });
 
-    log(`Game ${gameId}: playBotMove tx=${hash}`);
-    const rc = await pub.waitForTransactionReceipt({ hash });
+    log(`Game ${gameId}: submitted playBotMove tx hash=${hash}`);
 
+    // 7. Wait for receipt before releasing inFlight
+    const rc = await pub.waitForTransactionReceipt({ hash });
     if (rc.status === 'success') {
-      log(`Game ${gameId}: bot move confirmed (gas=${rc.gasUsed})`);
+      log(`Game ${gameId}: bot move confirmed on-chain (block=${rc.blockNumber}, gasUsed=${rc.gasUsed})`);
     } else {
-      log(`Game ${gameId}: bot move tx FAILED`);
+      log(`Game ${gameId}: bot move tx reverted on-chain (status=${rc.status})`);
     }
-  } catch (err) {
-    log(`Game ${gameId}: ERROR: ${err}`);
+  } catch (err: any) {
+    const msg = err?.shortMessage || err?.message || String(err);
+    if (msg.includes('not bot turn') || msg.includes('not active')) {
+      log(`Game ${gameId}: skipped (${msg})`);
+      trackedGames.delete(gameId);
+    } else {
+      log(`Game ${gameId}: ERROR: ${msg}`);
+    }
   } finally {
     inFlight.delete(gameId);
   }
 }
 
-// ---- Event watcher ---------------------------------------------------------
-async function watchEvents(): Promise<void> {
-  log(`Starting operator service [mode: ${DRY_RUN ? 'DRY-RUN (read-only, no txs)' : 'LIVE'}]`);
+// ---- State-driven scanner --------------------------------------------------
+export async function scanState(): Promise<void> {
+  if (isScanning) return;
+  isScanning = true;
+
+  try {
+    const totalCount = await pub.readContract({
+      address: CONTRACT_ADDR as `0x${string}`,
+      abi: ABI,
+      functionName: 'gameCount',
+    }) as bigint;
+
+    // Scan recent window: last 200 games, or all if total < 200
+    const startId = totalCount > MAX_SCAN_DEPTH ? totalCount - MAX_SCAN_DEPTH : 0n;
+    const candidates = new Set<bigint>(trackedGames);
+
+    for (let id = startId; id < totalCount; id++) {
+      candidates.add(id);
+    }
+
+    // Process candidate games sequentially to avoid nonce race conditions
+    for (const gameId of candidates) {
+      if (inFlight.has(gameId)) continue;
+
+      try {
+        const g = await pub.readContract({
+          address: CONTRACT_ADDR as `0x${string}`,
+          abi: ABI,
+          functionName: 'games',
+          args: [gameId],
+        }) as readonly [string, string, bigint, number, number, bigint, bigint];
+
+        const [, , , turn, status] = g;
+
+        if (status === 0) {
+          trackedGames.add(gameId);
+          if (turn === 1) {
+            await processBotMove(gameId);
+          }
+        } else {
+          trackedGames.delete(gameId);
+        }
+      } catch (gameErr: any) {
+        log(`Game ${gameId}: failed to read game state: ${gameErr?.message || gameErr}`);
+      }
+    }
+
+    // Heartbeat log every 30 seconds
+    const now = Date.now();
+    if (now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+      lastHeartbeatAt = now;
+      const blockNum = await pub.getBlockNumber();
+      log(`[HEARTBEAT] block=${blockNum}, scanned=${candidates.size} games (tracked=${trackedGames.size}, total=${totalCount})`);
+    }
+  } catch (err: any) {
+    log(`scanState error: ${err?.message || err}`);
+  } finally {
+    isScanning = false;
+  }
+}
+
+// ---- Main service entry point ----------------------------------------------
+async function main(): Promise<void> {
+  log(`Starting state-driven bot operator service [mode: ${DRY_RUN ? 'DRY-RUN (read-only, no txs)' : 'LIVE'}]`);
   log(`Operator address from key: ${account.address}`);
   log(`Contract address: ${CONTRACT_ADDR}`);
-  log(`RPC URL: ${RPC_URL.replace(/:\/\/.*@/, '://')}`); // sanitize if any basic auth
+  log(`RPC URL: ${RPC_URL.replace(/:\/\/.*@/, '://')}`);
   log(`Difficulty: ${DIFFICULTY}`);
 
-  // Startup verification: check code and botOperator() on-chain
+  // Startup verification
   const code = await pub.getCode({ address: CONTRACT_ADDR as `0x${string}` });
   if (!code || code === '0x') {
     log(`FATAL: No contract deployed at ${CONTRACT_ADDR}`);
@@ -195,52 +317,58 @@ async function watchEvents(): Promise<void> {
   }
 
   log(`Authorization verified: local key address matches contract botOperator.`);
-  log('Watching for MovePlayed events...');
 
-  // Poll for new events every 3 seconds (X Layer block time ~1-2s)
-  let lastBlock = await pub.getBlockNumber();
+  // Initial state scan immediately
+  log('Performing initial game state scan...');
+  await scanState();
 
-  while (true) {
+  // If in dry-run mode and not running as a persistent daemon, exit cleanly after scanning
+  if (DRY_RUN && process.argv.includes('--once')) {
+    log('[DRY-RUN] Completed single-pass scan. Exiting.');
+    process.exit(0);
+  }
+
+  // Optional: Event watcher as speed-up
+  let lastEventBlock = await pub.getBlockNumber();
+  setInterval(async () => {
     try {
-      const currentBlock = await pub.getBlockNumber();
-      if (currentBlock <= lastBlock) {
-        await new Promise(r => setTimeout(r, 3000));
-        continue;
-      }
-
-      const logs = await pub.getLogs({
-        address: CONTRACT_ADDR as `0x${string}`,
-        event: ABI[0] as any, // MovePlayed
-        fromBlock: lastBlock + 1n,
-        toBlock: currentBlock,
-      });
-
-      for (const event of logs) {
-        const args = event.args as { gameId?: bigint; col?: number; turn?: number };
-        const { gameId, turn } = args;
-        if (gameId === undefined || turn === undefined) continue;
-
-        log(`MovePlayed: gameId=${gameId}, col=${args.col}, turn=${turn}`);
-
-        // A human just played (turn=0 → now it's bot's turn)
-        if (turn === 0) {
-          // Fire async, don't await — allow other events to process
-          processBotMove(gameId).catch(err => {
-            log(`processBotMove error: ${err}`);
-          });
+      const curBlock = await pub.getBlockNumber();
+      if (curBlock > lastEventBlock) {
+        const logs = await pub.getLogs({
+          address: CONTRACT_ADDR as `0x${string}`,
+          event: ABI[0] as any, // MovePlayed
+          fromBlock: lastEventBlock + 1n,
+          toBlock: curBlock,
+        });
+        lastEventBlock = curBlock;
+        for (const ev of logs) {
+          const args = ev.args as { gameId?: bigint; turn?: number };
+          if (args.gameId !== undefined && args.turn === 0) {
+            log(`[EVENT] MovePlayed: gameId=${args.gameId}, turn=${args.turn} -> triggering immediate bot move check`);
+            trackedGames.add(args.gameId);
+            processBotMove(args.gameId).catch(e => log(`Event triggered bot move error: ${e}`));
+          }
         }
       }
+    } catch {}
+  }, 1500);
 
-      lastBlock = currentBlock;
-    } catch (err) {
-      log(`Poll error: ${err}`);
-    }
-
-    await new Promise(r => setTimeout(r, 3000));
+  // Periodic polling every 3 seconds
+  log(`State-driven polling active (interval: ${SCAN_INTERVAL_MS}ms)...`);
+  while (true) {
+    await new Promise(r => setTimeout(r, SCAN_INTERVAL_MS));
+    await scanState();
   }
 }
 
-watchEvents().catch(err => {
-  log(`Fatal: ${err}`);
-  process.exit(1);
-});
+// Run if called directly
+const isDirectCall = process.argv[1] && (
+  process.argv[1].endsWith('operator.ts') || process.argv[1].endsWith('operator.js')
+);
+
+if (isDirectCall) {
+  main().catch(err => {
+    log(`Fatal: ${err}`);
+    process.exit(1);
+  });
+}

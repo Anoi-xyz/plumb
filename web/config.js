@@ -23,6 +23,8 @@ window.TAPEFOUR_CONFIG = {
   // Game Economy & Timing Parameters
   rankedFee: '0.005', // 0.005 OKB
   rankedFeeWei: '5000000000000000',
+  defaultSessionGasAllowance: '0.005', // 0.005 OKB gas allowance for session key moves
+  defaultSessionGasAllowanceWei: '5000000000000000',
   poolSharePct: 60,   // 60% to weekly prize pool
   treasurySharePct: 40, // 40% to project treasury
   moveTimeoutSec: 86400, // 24 hours

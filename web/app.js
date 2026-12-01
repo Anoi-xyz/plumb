@@ -16,36 +16,103 @@ import {
   encodePlayMove,
   encodeClaimBotTimeout,
   encodeGames,
+  encodeGetBoard,
   decodeRevertReason,
 } from './abi.js';
+import { generatePrivateKey, privateKeyToAccount } from './signer.js';
 
 // ---- Ranked mode: EIP-6963 multi-injected wallet integration ----------------
 
-const CFG = window.TAPEFOUR_CONFIG ?? {};
+const CFG = (typeof window !== 'undefined' ? window.TAPEFOUR_CONFIG : {}) ?? {};
 
-// ---- Session key (ephemeral, stored in sessionStorage for this tab) --------
-function getOrCreateSessionKey() {
-  const KEY = 'tapefour_session_priv';
-  let priv = sessionStorage.getItem(KEY);
-  if (!priv) {
-    // Generate 32 random bytes
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    priv = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-    sessionStorage.setItem(KEY, priv);
-  }
-  return priv;
+const DEFAULT_SESSION_GAS_ALLOWANCE_WEI = CFG.defaultSessionGasAllowanceWei
+  ? BigInt(CFG.defaultSessionGasAllowanceWei)
+  : 5_000_000_000_000_000n;
+const DEFAULT_SESSION_GAS_ALLOWANCE_ETH = CFG.defaultSessionGasAllowance || '0.005';
+
+// ---- Session key storage helpers -------------------------------------------
+function getStorageKey(chainId, contractAddr, walletAddr, gameId) {
+  const c = chainId || CFG.chainId || 196;
+  const addr = (contractAddr || CFG.contractAddress || '').toLowerCase();
+  const w = (walletAddr || '').toLowerCase();
+  return `tapefour_sk_${c}_${addr}_${w}_${gameId}`;
 }
 
-// In this integration, the session key is the user's own wallet account (simpler, same security).
-// The contract accepts msg.sender == sessionKey OR msg.sender == human, so using the wallet for both is fine.
-async function getSessionKeyAddress(walletAddress) {
-  return walletAddress;
+function getActiveGameKey(chainId, contractAddr, walletAddr) {
+  const c = chainId || CFG.chainId || 196;
+  const addr = (contractAddr || CFG.contractAddress || '').toLowerCase();
+  const w = (walletAddr || '').toLowerCase();
+  return `tapefour_active_game_${c}_${addr}_${w}`;
+}
+
+function saveSessionKey(chainId, contractAddr, walletAddr, gameId, privKey) {
+  try {
+    const key = getStorageKey(chainId, contractAddr, walletAddr, gameId);
+    localStorage.setItem(key, privKey);
+    const activeKey = getActiveGameKey(chainId, contractAddr, walletAddr);
+    localStorage.setItem(activeKey, gameId.toString());
+  } catch (e) {
+    console.warn('Failed to save session key to localStorage:', e);
+  }
+}
+
+function loadSessionKey(chainId, contractAddr, walletAddr, gameId) {
+  try {
+    const key = getStorageKey(chainId, contractAddr, walletAddr, gameId);
+    return localStorage.getItem(key);
+  } catch (e) {
+    return null;
+  }
+}
+
+function removeSessionKey(chainId, contractAddr, walletAddr, gameId) {
+  try {
+    const key = getStorageKey(chainId, contractAddr, walletAddr, gameId);
+    localStorage.removeItem(key);
+    const activeKey = getActiveGameKey(chainId, contractAddr, walletAddr);
+    const active = localStorage.getItem(activeKey);
+    if (active === gameId.toString()) {
+      localStorage.removeItem(activeKey);
+    }
+  } catch (e) {
+    console.warn('Failed to remove session key:', e);
+  }
+}
+
+function loadActiveGameId(chainId, contractAddr, walletAddr) {
+  try {
+    const activeKey = getActiveGameKey(chainId, contractAddr, walletAddr);
+    return localStorage.getItem(activeKey);
+  } catch (e) {
+    return null;
+  }
+}
+
+function getConfig() {
+  return (typeof window !== 'undefined' && window.TAPEFOUR_CONFIG) ? window.TAPEFOUR_CONFIG : CFG;
+}
+
+function formatWeiToOkb(wei) {
+  const w = BigInt(wei);
+  const whole = w / 1_000_000_000_000_000_000n;
+  const frac = w % 1_000_000_000_000_000_000n;
+  if (frac === 0n) return whole.toString();
+  const fracStr = frac.toString().padStart(18, '0').replace(/0+$/, '');
+  return `${whole}.${fracStr}`;
+}
+
+function parseOkbToWei(okbStr) {
+  const str = String(okbStr ?? '').trim();
+  if (!str) return 0n;
+  const [wholePart, fracPart = ''] = str.split('.');
+  const whole = BigInt(wholePart || '0') * 1_000_000_000_000_000_000n;
+  const paddedFrac = (fracPart + '000000000000000000').slice(0, 18);
+  return whole + BigInt(paddedFrac);
 }
 
 // ---- RPC helpers (no external library) ------------------------------------
 async function rpcCall(method, params = []) {
-  const rpc = CFG.rpcUrl ?? 'https://rpc.xlayer.tech';
+  const rpc = getConfig().rpcUrl ?? 'https://rpc.xlayer.tech';
   const res = await fetch(rpc, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -104,9 +171,21 @@ class ConnectFourApp {
     this.walletAddress = null;
     this.rankedGameId = null;
     this.rankedFee = null;
+    this.currentGameFeeWei = null;
+    this.rankedEndedOnChain = false;
     this.sessionKeyAddr = null;
+    this.sessionPrivateKey = null;
+    this.sessionAccount = null;
+    this.sessionKeyBalance = 0n;
     this.isRankedGame = false;
     this.pendingTx = null;
+    this.pendingMoveCol = null;
+    this.isScanningActiveGames = false;
+    this.isSubmittingMove = false;
+    this.isPollingBotMove = false;
+    this.currentPollingGameId = null;
+    this.botPollerToken = 0;
+    this.wakePoller = null;
 
     this.initDOM();
     this.initWorker();
@@ -176,6 +255,22 @@ class ConnectFourApp {
     this.botTimeoutBar    = document.getElementById('botTimeoutBar');
     this.botTimeoutMsg    = document.getElementById('botTimeoutMsg');
     this.btnClaimBotRefund = document.getElementById('btnClaimBotRefund');
+    this.btnRefreshGame   = document.getElementById('btnRefreshGame');
+
+    // Session Key UI elements
+    this.sessionKeyAddrDisplay = document.getElementById('sessionKeyAddrDisplay');
+    this.sessionKeyBalanceDisplay = document.getElementById('sessionKeyBalanceDisplay');
+    this.btnSweepGas = document.getElementById('btnSweepGas');
+
+    // Verification Card UI elements
+    this.verifyLastMove = document.getElementById('verifyLastMove');
+    this.verifyVerdict = document.getElementById('verifyVerdict');
+    this.circuitVerdictBadge = document.getElementById('circuitVerdictBadge');
+    this.verifySourceDisplay = document.getElementById('verifySourceDisplay');
+
+    // Board lock overlay
+    this.boardLockOverlay = document.getElementById('boardLockOverlay');
+    this.btnLockStartRanked = document.getElementById('btnLockStartRanked');
 
     // Modals
     this.btnInspectMove    = document.getElementById('btnInspectMove');
@@ -193,6 +288,35 @@ class ConnectFourApp {
     this.btnCloseRankedModal = document.getElementById('btnCloseRankedModal');
     this.btnCancelRanked     = document.getElementById('btnCancelRanked');
     this.btnConfirmRanked    = document.getElementById('btnConfirmRanked');
+    this.modalGasAllowanceAmt = document.getElementById('modalGasAllowanceAmt');
+    this.modalTotalAmt       = document.getElementById('modalTotalAmt');
+
+    // Insufficient gas modal
+    this.insufficientGasModal = document.getElementById('insufficientGasModal');
+    this.btnCloseGasModal   = document.getElementById('btnCloseGasModal');
+    this.btnAddGasToKey      = document.getElementById('btnAddGasToKey');
+    this.btnSignMoveWithWallet = document.getElementById('btnSignMoveWithWallet');
+    this.gasCostNeeded       = document.getElementById('gasCostNeeded');
+    this.gasCurrentBal       = document.getElementById('gasCurrentBal');
+
+    // Active game warning modal
+    this.activeGameWarningModal = document.getElementById('activeGameWarningModal');
+    this.btnCloseActiveGameWarning = document.getElementById('btnCloseActiveGameWarning');
+    this.btnResumeActiveGame = document.getElementById('btnResumeActiveGame');
+    this.btnPayNewRankedAnyway = document.getElementById('btnPayNewRankedAnyway');
+    this.activeWarningGameId = document.getElementById('activeWarningGameId');
+
+    // Multiple active games picker modal
+    this.resumePickerModal   = document.getElementById('resumePickerModal');
+    this.btnCloseResumePicker = document.getElementById('btnCloseResumePicker');
+    this.resumeGamesList     = document.getElementById('resumeGamesList');
+
+    // Navigation notice modal
+    this.navNoticeModal      = document.getElementById('navNoticeModal');
+    this.btnCloseNavNotice   = document.getElementById('btnCloseNavNotice');
+    this.btnStayInGame       = document.getElementById('btnStayInGame');
+    this.btnConfirmLeave     = document.getElementById('btnConfirmLeave');
+    this.navNoticeGameId     = document.getElementById('navNoticeGameId');
 
     // Render 42 empty cell slots
     this.boardFrame.innerHTML = '';
@@ -346,9 +470,156 @@ class ConnectFourApp {
     if (this.btnClaimBotRefund) {
       this.btnClaimBotRefund.addEventListener('click', () => this.handleClaimBotRefund());
     }
+
+    // Board lock button
+    if (this.btnLockStartRanked) {
+      this.btnLockStartRanked.addEventListener('click', () => this.openRankedStartModal());
+    }
+
+    // Sweep remaining gas button
+    if (this.btnSweepGas) {
+      this.btnSweepGas.addEventListener('click', () => this.sweepSessionGas());
+    }
+
+    // Insufficient gas modal
+    if (this.btnCloseGasModal) {
+      this.btnCloseGasModal.addEventListener('click', () => {
+        if (this.insufficientGasModal) this.insufficientGasModal.classList.remove('active');
+      });
+    }
+    if (this.btnAddGasToKey) {
+      this.btnAddGasToKey.addEventListener('click', () => this.handleAddGasToKey());
+    }
+    if (this.btnSignMoveWithWallet) {
+      this.btnSignMoveWithWallet.addEventListener('click', () => this.handleSignMoveWithWallet());
+    }
+
+    // Active game warning modal
+    if (this.btnCloseActiveGameWarning) {
+      this.btnCloseActiveGameWarning.addEventListener('click', () => {
+        if (this.activeGameWarningModal) this.activeGameWarningModal.classList.remove('active');
+      });
+    }
+    if (this.btnResumeActiveGame) {
+      this.btnResumeActiveGame.addEventListener('click', () => {
+        if (this.activeGameWarningModal) this.activeGameWarningModal.classList.remove('active');
+      });
+    }
+    if (this.btnPayNewRankedAnyway) {
+      this.btnPayNewRankedAnyway.addEventListener('click', () => {
+        if (this.activeGameWarningModal) this.activeGameWarningModal.classList.remove('active');
+        this.openRankedStartModal();
+      });
+    }
+
+    // Multiple active games picker modal
+    if (this.btnCloseResumePicker) {
+      this.btnCloseResumePicker.addEventListener('click', () => {
+        if (this.resumePickerModal) this.resumePickerModal.classList.remove('active');
+      });
+    }
+
+    // Navigation away notice modal
+    if (this.btnCloseNavNotice) {
+      this.btnCloseNavNotice.addEventListener('click', () => {
+        if (this.navNoticeModal) this.navNoticeModal.classList.remove('active');
+      });
+    }
+    if (this.btnStayInGame) {
+      this.btnStayInGame.addEventListener('click', () => {
+        if (this.navNoticeModal) this.navNoticeModal.classList.remove('active');
+      });
+    }
+    if (this.btnConfirmLeave) {
+      this.btnConfirmLeave.addEventListener('click', () => {
+        window.location.href = 'index.html';
+      });
+    }
+
+    const homeLink = document.querySelector('.back-link');
+    if (homeLink) {
+      homeLink.addEventListener('click', (e) => {
+        if (this.isRankedGame && !this.isGameOver && this.rankedGameId !== null) {
+          e.preventDefault();
+          if (this.navNoticeGameId) this.navNoticeGameId.textContent = this.rankedGameId.toString();
+          if (this.navNoticeModal) this.navNoticeModal.classList.add('active');
+        }
+      });
+    }
+
+    if (this.btnRefreshGame) {
+      this.btnRefreshGame.addEventListener('click', () => this.handleManualRefresh());
+    }
+
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          this.handleVisibilityChange();
+        }
+      });
+    }
+
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('online', () => {
+        this.handleNetworkOnline();
+      });
+    }
+
+    window.addEventListener('beforeunload', (e) => {
+      if (this.isRankedGame && !this.isGameOver && this.rankedGameId !== null) {
+        e.preventDefault();
+        e.returnValue = 'Your active game stays on-chain and can be resumed anytime.';
+      }
+    });
+  }
+
+  handleVisibilityChange() {
+    if (this.isRankedGame && !this.isGameOver && this.rankedGameId !== null) {
+      if (this.isPollingBotMove && this.wakePoller) {
+        this.wakePoller();
+      } else if (this.turn === 1) {
+        this.watchForBotMove();
+      }
+    }
+  }
+
+  handleNetworkOnline() {
+    if (this.isRankedGame && !this.isGameOver && this.rankedGameId !== null) {
+      if (this.isPollingBotMove && this.wakePoller) {
+        this.wakePoller();
+      } else if (this.turn === 1) {
+        this.watchForBotMove();
+      }
+    }
+  }
+
+  async handleManualRefresh() {
+    if (!this.isRankedGame || this.isGameOver || this.rankedGameId === null) return;
+    if (this.btnRefreshGame) this.btnRefreshGame.disabled = true;
+    if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = 'Refreshing game state from chain...';
+    try {
+      if (this.isPollingBotMove && this.wakePoller) {
+        this.wakePoller();
+      } else {
+        await this.checkAndResumeActiveGame();
+      }
+    } catch (e) {
+      console.warn('Manual refresh error:', e);
+    } finally {
+      if (this.btnRefreshGame) this.btnRefreshGame.disabled = false;
+    }
   }
 
   handleNewGame() {
+    if (this.isRankedGame && !this.isGameOver && this.rankedGameId !== null) {
+      if (this.activeWarningGameId) {
+        this.activeWarningGameId.textContent = `#${this.rankedGameId}`;
+      }
+      if (this.activeGameWarningModal) {
+        this.activeGameWarningModal.classList.add('active');
+      }
+      return;
+    }
     if (this.gameMode === 'ranked') {
       this.openRankedStartModal();
     } else {
@@ -400,8 +671,19 @@ class ConnectFourApp {
     this.updateWeekDisplay();
     this.checkNetwork();
     this.checkOperatorHealth();
+
+    // Lock board if there is no active ranked game in progress
+    if (!this.isRankedGame || this.rankedGameId === null) {
+      if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'flex';
+      this.updatePickersAvailability();
+    } else {
+      if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'none';
+    }
+
     if (!this.walletAddress) {
       this.rankedStatusMsg.textContent = 'Connect wallet to start';
+    } else {
+      this.checkAndResumeActiveGame();
     }
   }
 
@@ -411,8 +693,205 @@ class ConnectFourApp {
     this.rankedStatPill.style.display = 'none';
     this.btnConnectWallet.style.display = 'none';
     if (this.networkWarningBar) this.networkWarningBar.style.display = 'none';
+    if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'none';
+    if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
+    if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
+    if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
     this.isRankedGame = false;
     this.rankedGameId = null;
+    this.currentGameFeeWei = null;
+    this.rankedEndedOnChain = false;
+    this.isPollingBotMove = false;
+    this.botPollerToken = (this.botPollerToken || 0) + 1;
+    if (this.wakePoller) this.wakePoller();
+    this.updatePickersAvailability();
+  }
+
+  isOutOfFundsError(err) {
+    const raw = (err?.rawError ? decodeRevertReason(err.rawError) : '') + ' ' +
+      (err?.revertReason || '') + ' ' +
+      (decodeRevertReason(err) || '') + ' ' +
+      (err?.message || '') + ' ' +
+      String(err || '');
+    const lower = raw.toLowerCase();
+    return lower.includes('outoffunds') ||
+      lower.includes('insufficient funds') ||
+      lower.includes('insufficient balance') ||
+      lower.includes("doesn't have enough funds");
+  }
+
+  translateUserError(err, context = {}) {
+    if (err?.isUserRejection) {
+      if (context.action === 'move') return 'Move canceled in wallet.';
+      if (context.action === 'refund') return 'Refund transaction canceled in wallet.';
+      if (context.action === 'connect') return 'Connection canceled in wallet.';
+      return 'Transaction was canceled in your wallet.';
+    }
+
+    if (this.isOutOfFundsError(err)) {
+      if (context.isSessionKey) {
+        if (context.action === 'sweep') {
+          return 'Your game key has no gas to cover the transfer.';
+        }
+        return 'Your game key has no gas. Add gas, or sign this move with your wallet.';
+      }
+      return 'Your wallet does not have enough OKB for this transaction and gas.';
+    }
+
+    const raw = (err?.revertReason || decodeRevertReason(err) || err?.message || String(err || '')).trim();
+    const lower = raw.toLowerCase();
+
+    if (lower.includes('not active')) return 'This game has already ended.';
+    if (lower.includes('not human turn') || lower.includes('not your turn')) return 'Waiting for bot move — it is not your turn right now.';
+    if (lower.includes('not authorised') || lower.includes('not authorized')) return 'Your wallet or game key is not authorized for this game.';
+    if (lower.includes('fee too low') || lower.includes('invalid fee')) return 'Entry fee is too low for this game.';
+    if (lower.includes('stipend exceeds cap')) return 'Gas allowance exceeds the maximum allowed cap.';
+    if (lower.includes('bot timeout not reached')) return 'Bot timeout has not been reached yet.';
+    if (lower.includes('col out of range') || lower.includes('move invalid')) return 'That column is not available for a move.';
+    if (lower.includes('week locked')) return 'This week prize pool is already locked.';
+    if (lower.includes('nonce too low') || lower.includes('already known') || lower.includes('replacement transaction underpriced')) {
+      return 'A previous transaction is still pending. Please wait a moment and try again.';
+    }
+    if (
+      lower.includes('403') ||
+      lower.includes('forbidden') ||
+      lower.includes('rate limit') ||
+      lower.includes('timeout') ||
+      lower.includes('timed out') ||
+      lower.includes('failed to fetch') ||
+      lower.includes('network') ||
+      lower.includes('502') ||
+      lower.includes('503') ||
+      lower.includes('504')
+    ) {
+      return 'Network connection issue contacting X Layer. Please try again.';
+    }
+
+    const looksRaw =
+      lower.includes('rpc ') ||
+      lower.includes('evm error') ||
+      lower.includes('eth_call') ||
+      lower.includes('eth_estimategas') ||
+      lower.includes('eth_send') ||
+      lower.includes('execution reverted') ||
+      lower.includes('json-rpc') ||
+      lower.includes('internal error') ||
+      lower.includes('move simulation error') ||
+      lower.includes('transaction simulation');
+
+    if (looksRaw || !raw) {
+      if (context.action === 'start') return 'Could not start the ranked game. Please check your wallet and try again.';
+      if (context.action === 'move') return 'Could not submit this move. Please try again.';
+      if (context.action === 'refund') return 'Could not claim the refund right now. Please try again.';
+      if (context.action === 'sweep') return 'Could not sweep remaining gas right now. Please try again.';
+      if (context.action === 'connect') return 'Could not connect to your wallet. Please try again.';
+      return 'Something went wrong. Please try again.';
+    }
+
+    return raw;
+  }
+
+  getRankedFeeWei(gameFeeWeiOverride = null) {
+    const cfg = getConfig();
+    if (gameFeeWeiOverride !== null && gameFeeWeiOverride !== undefined && BigInt(gameFeeWeiOverride) > 0n) {
+      return BigInt(gameFeeWeiOverride);
+    }
+    if (this.currentGameFeeWei !== null && this.currentGameFeeWei > 0n) {
+      return this.currentGameFeeWei;
+    }
+    if (this.rankedFee !== null && this.rankedFee > 0n) {
+      return this.rankedFee;
+    }
+    if (cfg.rankedFeeWei) {
+      return BigInt(cfg.rankedFeeWei);
+    }
+    if (cfg.rankedFee) {
+      return parseOkbToWei(cfg.rankedFee);
+    }
+    return 5_000_000_000_000_000n;
+  }
+
+  formatSettlementSummary(gameFeeWeiOverride = null) {
+    const cfg = getConfig();
+    const feeWei = this.getRankedFeeWei(gameFeeWeiOverride);
+    const poolPct = cfg.poolSharePct != null ? BigInt(cfg.poolSharePct) : 60n;
+    const treasuryPct = cfg.treasurySharePct != null ? BigInt(cfg.treasurySharePct) : (100n - poolPct);
+    const totalPct = poolPct + treasuryPct;
+
+    const toPoolWei = totalPct > 0n ? (feeWei * poolPct) / totalPct : 0n;
+    const toTreasuryWei = feeWei - toPoolWei;
+
+    const treasuryOkb = formatWeiToOkb(toTreasuryWei);
+    const poolOkb = formatWeiToOkb(toPoolWei);
+    const weekNum = this.getWeekNumber();
+
+    return `Entry fee settled: ${treasuryOkb} OKB to the treasury, ${poolOkb} OKB to the Week ${weekNum} prize pool.`;
+  }
+
+  async finalizeRankedGameOver(status, options = {}) {
+    const cfg = getConfig();
+    this.isGameOver = true;
+    this.isBotThinking = false;
+    this.isPollingBotMove = false;
+    this.botPollerToken = (this.botPollerToken || 0) + 1;
+    if (this.wakePoller) this.wakePoller();
+    this.pendingMoveCol = null;
+    if (options.fromChain) {
+      this.rankedEndedOnChain = true;
+    }
+
+    // Clear any old status or transaction messages from earlier failed or simulated actions
+    if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
+    if (this.rankedTxStatus) this.rankedTxStatus.textContent = '';
+    if (this.rankedTxLink) {
+      this.rankedTxLink.textContent = '—';
+      this.rankedTxLink.href = '#';
+    }
+    if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
+    if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = '';
+    if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'none';
+    if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'none';
+    if (this.insufficientGasModal) this.insufficientGasModal.classList.remove('active');
+
+    const settlement = this.formatSettlementSummary(options.feeWei ?? null);
+    let stageStatus = 'Game Over';
+    let rankedSummary = 'Game Over';
+
+    if (status === 1) {
+      this.highlightWinningLine(0);
+      stageStatus = '🎉 You won';
+      rankedSummary = `You won. ${settlement}`;
+    } else if (status === 2) {
+      this.highlightWinningLine(1);
+      stageStatus = 'Bot won';
+      rankedSummary = `Bot won. ${settlement}`;
+    } else if (status === 4) {
+      stageStatus = 'Bot won (forfeit)';
+      rankedSummary = `Bot won (forfeit). ${settlement}`;
+    } else if (status === 3) {
+      stageStatus = '🤝 Draw — Entry fee refunded';
+      rankedSummary = 'Draw. Entry fee refunded.';
+    } else if (status === 5) {
+      stageStatus = 'Game voided — Entry fee refunded';
+      rankedSummary = 'Game voided. Entry fee refunded.';
+    }
+
+    if (this.statusMessage) this.statusMessage.textContent = stageStatus;
+    if (this.rankedStatusMsg) this.rankedStatusMsg.textContent = rankedSummary;
+
+    this.updatePickersAvailability();
+    this.updateStatus();
+
+    if (this.rankedGameId !== null) {
+      removeSessionKey(cfg.chainId, cfg.contractAddress, this.walletAddress, this.rankedGameId);
+    }
+
+    if (!options.skipBalanceCheck && this.sessionKeyAddr) {
+      await this.updateSessionKeyBalance();
+    }
+    if (this.btnSweepGas) {
+      this.btnSweepGas.style.display = (this.isGameOver && this.sessionKeyBalance > 0n) ? 'block' : 'none';
+    }
   }
 
   async checkNetwork() {
@@ -518,6 +997,9 @@ class ConnectFourApp {
   handleChainChanged(chainId) {
     console.log('Chain changed to:', chainId);
     this.checkNetwork();
+    if (this.gameMode === 'ranked') {
+      this.checkAndResumeActiveGame();
+    }
   }
 
   handleAccountsChanged(accounts) {
@@ -525,12 +1007,14 @@ class ConnectFourApp {
       this.executeDisconnect();
     } else {
       this.walletAddress = accounts[0];
-      this.sessionKeyAddr = accounts[0];
       this.btnConnectWallet.textContent = `${this.walletAddress.slice(0, 6)}…${this.walletAddress.slice(-4)}`;
       if (this.linkViewExplorer) {
         this.linkViewExplorer.href = `https://www.oklink.com/xlayer/address/${this.walletAddress}`;
       }
       this.checkNetwork();
+      if (this.gameMode === 'ranked') {
+        this.checkAndResumeActiveGame();
+      }
     }
   }
 
@@ -646,7 +1130,6 @@ class ConnectFourApp {
     try {
       const result = await this.wallet.connect(walletDetail);
       this.walletAddress = result.address;
-      this.sessionKeyAddr = await getSessionKeyAddress(this.walletAddress);
 
       // Update UI
       this.btnConnectWallet.textContent = `${this.walletAddress.slice(0, 6)}…${this.walletAddress.slice(-4)}`;
@@ -659,7 +1142,7 @@ class ConnectFourApp {
       if (err.isUserRejection) {
         this.rankedStatusMsg.textContent = 'Connection canceled in wallet';
       } else {
-        this.rankedStatusMsg.textContent = `Connection failed: ${err.message}`;
+        this.rankedStatusMsg.textContent = `Connection failed: ${this.translateUserError(err, { action: 'connect' })}`;
       }
       return;
     }
@@ -679,6 +1162,13 @@ class ConnectFourApp {
       await this.checkOperatorHealth();
     } catch (e) {
       console.warn('Post-connect checkOperatorHealth error:', e);
+    }
+    try {
+      if (this.gameMode === 'ranked') {
+        await this.checkAndResumeActiveGame();
+      }
+    } catch (e) {
+      console.warn('Post-connect checkAndResumeActiveGame error:', e);
     }
   }
 
@@ -775,8 +1265,18 @@ class ConnectFourApp {
       const fee = BigInt(result);
       this.rankedFee = fee;
       const feeEth = Number(fee) / 1e18;
+      const allowanceEth = Number(DEFAULT_SESSION_GAS_ALLOWANCE_ETH);
+      const totalEth = feeEth + allowanceEth;
+
       this.rankedFeeDisplay.textContent = `Fee: ${feeEth} OKB`;
-      document.getElementById('modalFeeAmt').textContent = `${feeEth} OKB`;
+      const feeEl = document.getElementById('modalFeeAmt');
+      if (feeEl) feeEl.textContent = `${feeEth} OKB`;
+      if (this.modalGasAllowanceAmt) {
+        this.modalGasAllowanceAmt.textContent = `${DEFAULT_SESSION_GAS_ALLOWANCE_ETH} OKB (stays in your game key, not a fee)`;
+      }
+      if (this.modalTotalAmt) {
+        this.modalTotalAmt.textContent = `${totalEth.toFixed(3)} OKB`;
+      }
     } catch (e) {
       console.warn('Could not load ranked fee:', e);
     }
@@ -794,6 +1294,7 @@ class ConnectFourApp {
       if (!ok) return;
     }
     await this.checkOperatorHealth();
+    await this.loadRankedFee();
     this.rankedStartModal.classList.add('active');
   }
 
@@ -816,11 +1317,17 @@ class ConnectFourApp {
     this.rankedTxStatus.textContent = 'simulating...';
 
     try {
-      // Encode startRanked(address sessionKey) using generated encoder (0x173bda98)
-      const sessionKey = this.sessionKeyAddr || this.walletAddress;
+      // 1. Generate new ephemeral session key
+      const privKey = generatePrivateKey();
+      const sessionAccount = privateKeyToAccount(privKey);
+      const sessionKey = sessionAccount.address;
+
+      // 2. Encode startRanked(address sessionKey) using generated encoder (0x173bda98)
       const data = encodeStartRanked(sessionKey);
       const feeWei = this.rankedFee ?? (CFG.rankedFeeWei ? BigInt(CFG.rankedFeeWei) : 5_000_000_000_000_000n);
-      const value = '0x' + feeWei.toString(16);
+      const allowanceWei = DEFAULT_SESSION_GAS_ALLOWANCE_WEI;
+      const totalValueWei = feeWei + allowanceWei;
+      const value = '0x' + totalValueWei.toString(16);
 
       // Preflight simulation & estimation before opening wallet
       const txHash = await this.simulateAndSendTx(
@@ -839,7 +1346,6 @@ class ConnectFourApp {
       }
 
       // Parse gameId from logs (GameStarted event: topic0 = keccak256("GameStarted(uint256,address,address,uint64)"))
-      // The first indexed param is gameId
       let gameId = 0n;
       for (const log of rc.logs) {
         if (log.address.toLowerCase() === CFG.contractAddress.toLowerCase() && log.topics.length >= 2) {
@@ -850,9 +1356,33 @@ class ConnectFourApp {
 
       this.rankedGameId = gameId;
       this.isRankedGame = true;
+      this.isGameOver = false;
+      this.rankedEndedOnChain = false;
+      this.currentGameFeeWei = feeWei;
+      this.sessionPrivateKey = privKey;
+      this.sessionAccount = sessionAccount;
+      this.sessionKeyAddr = sessionKey;
+      if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
+      if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
+      if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'none';
+      if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'none';
+
+      // Persist session key and active game ID
+      saveSessionKey(CFG.chainId, CFG.contractAddress, this.walletAddress, gameId, privKey);
+
       this.rankedGameInfo.style.display = 'flex';
       document.getElementById('rankedGameId').textContent = gameId.toString();
       this.statGameId.textContent = gameId.toString();
+      if (this.sessionKeyAddrDisplay) {
+        this.sessionKeyAddrDisplay.textContent = `${sessionKey.slice(0, 6)}…${sessionKey.slice(-4)}`;
+        this.sessionKeyAddrDisplay.title = sessionKey;
+      }
+      await this.updateSessionKeyBalance();
+
+      if (this.boardLockOverlay) {
+        this.boardLockOverlay.style.display = 'none';
+      }
+
       this.rankedTxStatus.textContent = 'confirmed ✓';
       this.rankedStatusMsg.textContent = `Game #${gameId} started! Your move.`;
 
@@ -868,10 +1398,10 @@ class ConnectFourApp {
         this.rankedStatusMsg.textContent = 'Transaction was canceled in your wallet.';
         this.rankedTxStatus.textContent = 'canceled';
       } else if (err.isSimulationRevert || err.isSimulationError) {
-        this.rankedStatusMsg.textContent = err.revertReason || err.message;
+        this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'start' });
         this.rankedTxStatus.textContent = 'simulation error';
       } else {
-        this.rankedStatusMsg.textContent = `Transaction failed: ${err.message}`;
+        this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'start' });
         this.rankedTxStatus.textContent = 'failed';
       }
     }
@@ -884,43 +1414,626 @@ class ConnectFourApp {
     this.rankedTxStatus.textContent = 'pending';
   }
 
-  async submitRankedMove(col) {
-    if (!this.walletAddress || !CFG.contractAddress || this.rankedGameId === null) return;
+  async updateSessionKeyBalance() {
+    if (!this.sessionKeyAddr) return 0n;
+    try {
+      const balHex = await rpcCall('eth_getBalance', [this.sessionKeyAddr, 'latest']);
+      const bal = BigInt(balHex);
+      this.sessionKeyBalance = bal;
+      const balEth = (Number(bal) / 1e18).toFixed(4);
+      if (this.sessionKeyBalanceDisplay) {
+        this.sessionKeyBalanceDisplay.textContent = `${balEth} OKB`;
+      }
+      if (this.btnSweepGas) {
+        this.btnSweepGas.style.display = (this.isGameOver && bal > 0n) ? 'block' : 'none';
+      }
+      return bal;
+    } catch (err) {
+      console.warn('Could not read session key balance:', err);
+      return 0n;
+    }
+  }
 
-    this.rankedStatusMsg.textContent = `Submitting move (col ${col})...`;
+  async submitRankedMove(col, forceWallet = false, opts = {}) {
+    if (!this.walletAddress || !CFG.contractAddress || this.rankedGameId === null) return false;
+    if (this.isGameOver && !opts.allowFinalMove) return false;
+    if (this.rankedEndedOnChain) return false;
+
+    const moveGameId = this.rankedGameId;
+    this.rankedStatusMsg.textContent = `Submitting move (col ${col + 1})...`;
     this.rankedTxStatus.textContent = 'simulating...';
 
-    try {
-      // Encode playMove(uint256 gameId, uint8 col) using generated encoder (0xcdc6317f)
-      const data = encodePlayMove(this.rankedGameId, col);
-      const txHash = await this.simulateAndSendTx(
-        { to: CFG.contractAddress, data, value: '0x0' },
-        CFG.estimatedMoveGas || 3450000
-      );
-      this.showTx(txHash);
+    const useSession = !forceWallet && this.sessionAccount && this.sessionPrivateKey;
 
-      const rc = await waitForReceipt(txHash);
-      if (rc.status !== '0x1') {
-        this.rankedStatusMsg.textContent = 'Move rejected on-chain!';
-        this.rankedTxStatus.textContent = 'rejected';
+    if (useSession) {
+      try {
+        const gasPriceHex = await rpcCall('eth_gasPrice');
+        const gasPrice = BigInt(gasPriceHex);
+        const estimatedGas = BigInt(CFG.estimatedMoveGas || 3450000);
+        const marginGas = (estimatedGas * 125n) / 100n;
+        const requiredBalance = marginGas * gasPrice;
+
+        await this.updateSessionKeyBalance();
+
+        if (this.sessionKeyBalance < requiredBalance) {
+          // Never silently fall back to wallet. Show clear choices.
+          this.pendingMoveCol = col;
+          if (this.gasCostNeeded) {
+            this.gasCostNeeded.textContent = `~${(Number(requiredBalance) / 1e18).toFixed(5)} OKB`;
+          }
+          if (this.gasCurrentBal) {
+            this.gasCurrentBal.textContent = `${(Number(this.sessionKeyBalance) / 1e18).toFixed(5)} OKB`;
+          }
+          if (this.insufficientGasModal) {
+            this.insufficientGasModal.classList.add('active');
+          }
+          this.rankedStatusMsg.textContent = 'Your game key has no gas. Add gas, or sign this move with your wallet.';
+          this.rankedTxStatus.textContent = 'awaiting choice';
+          return false;
+        }
+
+        if (this.rankedEndedOnChain || this.rankedGameId !== moveGameId) return false;
+        if (this.isGameOver && !opts.allowFinalMove) return false;
+
+        // Session key is funded: sign in-browser directly and send via eth_sendRawTransaction
+        const from = this.sessionAccount.address;
+        const to = CFG.contractAddress;
+        const data = encodePlayMove(moveGameId, col);
+
+        // Preflight simulation to prevent on-chain reverts
+        try {
+          const callResult = await rpcCall('eth_call', [{ from, to, data, value: '0x0' }, 'latest']);
+          if (typeof callResult === 'string' && (callResult.startsWith('0x08c379a0') || callResult.startsWith('0x4e487b71'))) {
+            const reason = decodeRevertReason(callResult);
+            throw new Error(`Move simulation reverted: ${reason}`);
+          }
+        } catch (simErr) {
+          const reason = decodeRevertReason(simErr);
+          const wrapped = new Error(`Move simulation error: ${reason}`);
+          wrapped.rawError = simErr;
+          throw wrapped;
+        }
+
+        if (this.rankedEndedOnChain || this.rankedGameId !== moveGameId) return false;
+        if (this.isGameOver && !opts.allowFinalMove) return false;
+
+        const nonceHex = await rpcCall('eth_getTransactionCount', [from, 'pending']);
+        const nonce = Number(nonceHex);
+
+        const rawTx = await this.sessionAccount.signTransaction({
+          to,
+          data,
+          value: 0n,
+          nonce,
+          gas: marginGas,
+          gasPrice,
+          chainId: CFG.chainId || 196,
+        });
+
+        const txHash = await rpcCall('eth_sendRawTransaction', [rawTx]);
+        this.showTx(txHash);
+
+        const rc = await waitForReceipt(txHash);
+        if (rc.status !== '0x1') {
+          this.isSubmittingMove = false;
+          if (!this.isGameOver) {
+            this.rankedStatusMsg.textContent = 'Move rejected on-chain!';
+            this.rankedTxStatus.textContent = 'rejected';
+          }
+          return false;
+        }
+        this.isSubmittingMove = false;
+        await this.updateSessionKeyBalance();
+        if (this.isGameOver) {
+          if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
+          return true;
+        }
+        this.rankedTxStatus.textContent = 'confirmed ✓';
+        this.rankedStatusMsg.textContent = 'Move confirmed — waiting for bot...';
+        this.watchForBotMove();
+        return true;
+      } catch (err) {
+        this.isSubmittingMove = false;
+        console.error('Session move error:', err);
+        if (this.rankedEndedOnChain) return false;
+        const friendly = this.translateUserError(err, { isSessionKey: true, action: 'move' });
+        if (!this.isGameOver) {
+          this.rankedStatusMsg.textContent = friendly;
+          if (this.isOutOfFundsError(err)) {
+            this.pendingMoveCol = col;
+            if (this.gasCurrentBal) {
+              this.gasCurrentBal.textContent = `${(Number(this.sessionKeyBalance) / 1e18).toFixed(5)} OKB`;
+            }
+            if (this.insufficientGasModal) {
+              this.insufficientGasModal.classList.add('active');
+            }
+            this.rankedTxStatus.textContent = 'awaiting choice';
+          } else {
+            this.rankedTxStatus.textContent = 'error';
+          }
+        }
         return false;
       }
-      this.rankedTxStatus.textContent = 'confirmed ✓';
-      this.rankedStatusMsg.textContent = 'Move confirmed — waiting for bot...';
-      return true;
-    } catch (err) {
-      console.error('Ranked move error:', err);
-      if (err.isUserRejection) {
-        this.rankedStatusMsg.textContent = 'Move canceled in wallet.';
-        this.rankedTxStatus.textContent = 'canceled';
-      } else if (err.isSimulationRevert || err.isSimulationError) {
-        this.rankedStatusMsg.textContent = err.revertReason || err.message;
-        this.rankedTxStatus.textContent = 'simulation error';
-      } else {
-        this.rankedStatusMsg.textContent = `Move error: ${err.message}`;
-        this.rankedTxStatus.textContent = 'error';
+    } else {
+      // Wallet fallback (user choice or missing session key)
+      try {
+        const data = encodePlayMove(moveGameId, col);
+        const txHash = await this.simulateAndSendTx(
+          { to: CFG.contractAddress, data, value: '0x0' },
+          CFG.estimatedMoveGas || 3450000
+        );
+        this.showTx(txHash);
+
+        const rc = await waitForReceipt(txHash);
+        if (rc.status !== '0x1') {
+          this.isSubmittingMove = false;
+          if (!this.isGameOver) {
+            this.rankedStatusMsg.textContent = 'Move rejected on-chain!';
+            this.rankedTxStatus.textContent = 'rejected';
+          }
+          return false;
+        }
+        this.isSubmittingMove = false;
+        if (this.isGameOver) {
+          if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
+          return true;
+        }
+        this.rankedTxStatus.textContent = 'confirmed ✓';
+        this.rankedStatusMsg.textContent = 'Move confirmed — waiting for bot...';
+        this.watchForBotMove();
+        return true;
+      } catch (err) {
+        this.isSubmittingMove = false;
+        console.error('Wallet move error:', err);
+        if (this.rankedEndedOnChain) return false;
+        if (!this.isGameOver) {
+          if (err.isUserRejection) {
+            this.rankedStatusMsg.textContent = 'Move canceled in wallet.';
+            this.rankedTxStatus.textContent = 'canceled';
+          } else if (err.isSimulationRevert || err.isSimulationError) {
+            this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'move' });
+            this.rankedTxStatus.textContent = 'simulation error';
+          } else {
+            this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'move' });
+            this.rankedTxStatus.textContent = 'error';
+          }
+        }
+        return false;
       }
-      return false;
+    }
+  }
+
+  async handleAddGasToKey() {
+    if (this.insufficientGasModal) this.insufficientGasModal.classList.remove('active');
+    if (this.isGameOver || !this.isRankedGame || this.rankedGameId === null) return;
+    if (!this.sessionKeyAddr || !this.walletAddress) return;
+
+    this.rankedStatusMsg.textContent = 'Funding game key from wallet...';
+    try {
+      const value = '0x' + DEFAULT_SESSION_GAS_ALLOWANCE_WEI.toString(16);
+      const txHash = await this.wallet.sendTransaction({
+        to: this.sessionKeyAddr,
+        value,
+        data: '0x',
+      }, 50000n);
+      this.showTx(txHash);
+      await waitForReceipt(txHash);
+      await this.updateSessionKeyBalance();
+      this.rankedStatusMsg.textContent = 'Game key funded! Resuming move...';
+
+      // Retry the pending move with funded session key
+      if (this.pendingMoveCol !== null) {
+        const col = this.pendingMoveCol;
+        this.pendingMoveCol = null;
+        this.executeMove(col);
+      }
+    } catch (err) {
+      console.error('Add gas error:', err);
+      this.rankedStatusMsg.textContent = 'Gas top-up canceled or failed.';
+    }
+  }
+
+  async handleSignMoveWithWallet() {
+    if (this.insufficientGasModal) this.insufficientGasModal.classList.remove('active');
+    if (this.isGameOver || !this.isRankedGame || this.rankedGameId === null) {
+      this.pendingMoveCol = null;
+      return;
+    }
+    if (this.pendingMoveCol !== null) {
+      const col = this.pendingMoveCol;
+      this.pendingMoveCol = null;
+      // Re-trigger move but forcing wallet prompt
+      this.submitRankedMove(col, true).then(ok => {
+        if (!ok) {
+          console.error('On-chain wallet move rejected');
+        }
+      });
+    }
+  }
+
+  async sweepSessionGas() {
+    if (!this.sessionAccount || !this.walletAddress || this.sessionKeyBalance === 0n) return;
+    try {
+      this.rankedStatusMsg.textContent = 'Sweeping remaining gas back to your wallet...';
+      const gasPriceHex = await rpcCall('eth_gasPrice');
+      const gasPrice = BigInt(gasPriceHex);
+      const gasCost = 21000n * gasPrice;
+
+      if (this.sessionKeyBalance <= gasCost) {
+        alert('Remaining balance is too small to cover gas for transfer.');
+        return;
+      }
+
+      const valueToSend = this.sessionKeyBalance - gasCost;
+      const nonceHex = await rpcCall('eth_getTransactionCount', [this.sessionAccount.address, 'pending']);
+      const nonce = Number(nonceHex);
+
+      const rawTx = await this.sessionAccount.signTransaction({
+        to: this.walletAddress,
+        value: valueToSend,
+        data: '0x',
+        nonce,
+        gas: 21000n,
+        gasPrice,
+        chainId: CFG.chainId || 196,
+      });
+
+      const txHash = await rpcCall('eth_sendRawTransaction', [rawTx]);
+      this.showTx(txHash);
+      await waitForReceipt(txHash);
+
+      const ethSwept = (Number(valueToSend) / 1e18).toFixed(4);
+      this.rankedStatusMsg.textContent = `Swept ${ethSwept} OKB back to your wallet!`;
+      await this.updateSessionKeyBalance();
+      if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
+
+      // Purge session key from storage
+      if (this.rankedGameId !== null) {
+        removeSessionKey(CFG.chainId, CFG.contractAddress, this.walletAddress, this.rankedGameId);
+      }
+    } catch (err) {
+      console.error('Sweep gas error:', err);
+      this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: true, action: 'sweep' });
+    }
+  }
+
+  async checkAndResumeActiveGame() {
+    if (!this.walletAddress || !CFG.contractAddress || this.isScanningActiveGames) return;
+    this.isScanningActiveGames = true;
+
+    try {
+      const expectedChainId = CFG.chainId || 196;
+      // Fast path: check localStorage
+      const savedGameId = loadActiveGameId(expectedChainId, CFG.contractAddress, this.walletAddress);
+      if (savedGameId) {
+        try {
+          const gameData = await readContractView(CFG.contractAddress, encodeGames(BigInt(savedGameId)));
+          if (gameData && gameData !== '0x' && gameData.length >= 66) {
+            const hex = gameData.slice(2);
+            const status = parseInt(hex.slice(256, 320), 16);
+            const human = '0x' + hex.slice(24, 64);
+            if (status === 0 && human.toLowerCase() === this.walletAddress.toLowerCase()) {
+              console.log(`Resuming saved active game #${savedGameId}`);
+              await this.resumeGame(BigInt(savedGameId), hex);
+              this.isScanningActiveGames = false;
+              return;
+            } else {
+              removeSessionKey(expectedChainId, CFG.contractAddress, this.walletAddress, BigInt(savedGameId));
+            }
+          }
+        } catch (err) {
+          console.warn('Error verifying saved active game:', err);
+        }
+      }
+
+      // Fallback: scan most recent games (last 200) from contract
+      const countHex = await readContractView(CFG.contractAddress, SELECTORS.gameCount);
+      if (!countHex || countHex === '0x') {
+        this.isScanningActiveGames = false;
+        return;
+      }
+      const totalGames = BigInt(countHex);
+      if (totalGames === 0n) {
+        this.isScanningActiveGames = false;
+        return;
+      }
+
+      const scanLimit = 200n;
+      const startId = totalGames > scanLimit ? totalGames - scanLimit : 0n;
+      const activeFound = [];
+
+      for (let id = totalGames - 1n; id >= startId; id--) {
+        try {
+          const gHex = await readContractView(CFG.contractAddress, encodeGames(id));
+          if (!gHex || gHex === '0x') continue;
+          const hex = gHex.slice(2);
+          const human = '0x' + hex.slice(24, 64);
+          const status = parseInt(hex.slice(256, 320), 16);
+          if (status === 0 && human.toLowerCase() === this.walletAddress.toLowerCase()) {
+            activeFound.push({ id, hex });
+          }
+        } catch (e) {
+          // ignore single game read failure
+        }
+      }
+
+      if (activeFound.length === 1) {
+        console.log(`Found active game #${activeFound[0].id} for wallet`);
+        await this.resumeGame(activeFound[0].id, activeFound[0].hex);
+      } else if (activeFound.length > 1) {
+        this.showResumePicker(activeFound);
+      } else {
+        if (this.gameMode === 'ranked' && !this.isRankedGame) {
+          if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'flex';
+          this.updatePickersAvailability();
+        }
+      }
+    } catch (err) {
+      console.warn('checkAndResumeActiveGame error:', err);
+    } finally {
+      this.isScanningActiveGames = false;
+    }
+  }
+
+  showResumePicker(games) {
+    if (!this.resumePickerModal || !this.resumeGamesList) return;
+    this.resumeGamesList.innerHTML = '';
+    for (const g of games) {
+      const item = document.createElement('div');
+      item.className = 'active-game-item';
+
+      const left = document.createElement('div');
+      left.innerHTML = `<b>Game #${g.id}</b> <small class="text-muted">(Active on-chain)</small>`;
+      item.appendChild(left);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill pri';
+      btn.textContent = 'Resume';
+      btn.addEventListener('click', () => {
+        this.resumePickerModal.classList.remove('active');
+        this.resumeGame(g.id, g.hex);
+      });
+      item.appendChild(btn);
+
+      this.resumeGamesList.appendChild(item);
+    }
+    this.resumePickerModal.classList.add('active');
+  }
+
+  updateVerificationCard(col, player, source = 'local circuit simulation', verdict = 'Valid Move') {
+    const colNumber = (col !== undefined && col !== null && col >= 0) ? (col + 1) : null;
+    let playerLabel = 'You';
+    if (player === 1 || player === 'Bot' || player === 'bot') {
+      playerLabel = 'Bot';
+    } else if (player === 0 || player === 'You' || player === 'human') {
+      playerLabel = 'You';
+    } else if (typeof player === 'string') {
+      playerLabel = player;
+    }
+
+    if (this.verifyLastMove) {
+      this.verifyLastMove.textContent = colNumber ? `Col ${colNumber} · ${playerLabel}` : '—';
+    }
+    if (this.verifyVerdict) {
+      this.verifyVerdict.textContent = verdict;
+    }
+    if (this.circuitVerdictBadge) {
+      this.circuitVerdictBadge.textContent = 'Valid';
+    }
+    const isChain = (source === 'on-chain' || (typeof source === 'string' && source.includes('on-chain')));
+    const srcDisplay = isChain ? 'On-chain (TapeOut circuit)' : 'Local circuit simulation';
+    if (this.verifySourceDisplay) {
+      this.verifySourceDisplay.textContent = srcDisplay;
+    }
+    if (this.badgeSource) {
+      this.badgeSource.textContent = `Verified: ${srcDisplay.toLowerCase()}`;
+    }
+    if (this.btnInspectMove) {
+      this.btnInspectMove.style.display = 'inline-block';
+    }
+
+    // Persist last move for active ranked game
+    if (this.isRankedGame && this.rankedGameId !== null && colNumber) {
+      try {
+        const key = `tapefour_last_move_${CFG.chainId || 196}_${(CFG.contractAddress || '').toLowerCase()}_${(this.walletAddress || '').toLowerCase()}_${this.rankedGameId}`;
+        localStorage.setItem(key, JSON.stringify({ col, player: playerLabel }));
+      } catch (e) {}
+    }
+  }
+
+  async deriveLastMoveOnResume(gameId, boardA, boardB, turn) {
+    if (boardA === 0n && boardB === 0n) return null;
+
+    // 1. Try querying eth_getLogs for MovePlayed on this gameId
+    try {
+      const logs = await rpcCall('eth_getLogs', [{
+        address: CFG.contractAddress,
+        topics: [
+          '0xef44c7767b01ae6d92db35c26252f9ad168ecaa898fd6093c36dbd54f98e0b64',
+          encodeUint256(gameId),
+        ],
+        fromBlock: '0x0',
+        toBlock: 'latest',
+      }]);
+      if (logs && logs.length > 0) {
+        const lastLog = logs[logs.length - 1];
+        const col = parseInt(lastLog.data.slice(2, 66), 16);
+        const moverTurn = parseInt(lastLog.data.slice(66, 130), 16);
+        return { col, player: moverTurn === 0 ? 'You' : 'Bot' };
+      }
+    } catch (err) {
+      // getLogs may fail or be unsupported in some RPCs; continue to fallbacks
+    }
+
+    // 2. Try localStorage saved last move
+    try {
+      const key = `tapefour_last_move_${CFG.chainId || 196}_${(CFG.contractAddress || '').toLowerCase()}_${(this.walletAddress || '').toLowerCase()}_${gameId}`;
+      const saved = localStorage.getItem(key);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed.col === 'number') {
+          return parsed;
+        }
+      }
+    } catch (e) {}
+
+    // 3. Fallback: derive from board topmost stones
+    const lastMoverTurn = (turn === 0 ? 1 : 0);
+    const moverBoard = (lastMoverTurn === 1 ? boardB : boardA);
+    const occ = boardA | boardB;
+
+    let bestCol = -1;
+    let maxRow = -1;
+
+    for (let c = 0; c < COLS; c++) {
+      for (let r = ROWS - 1; r >= 0; r--) {
+        const idx = cellIndex(c, r);
+        if (((occ >> BigInt(idx)) & 1n) === 1n) {
+          if (((moverBoard >> BigInt(idx)) & 1n) === 1n) {
+            if (r > maxRow) {
+              maxRow = r;
+              bestCol = c;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    if (bestCol >= 0) {
+      return { col: bestCol, player: lastMoverTurn === 0 ? 'You' : 'Bot' };
+    }
+    return null;
+  }
+
+  async resumeGame(gameId, preloadedHex = null) {
+    try {
+      let hex = preloadedHex;
+      if (!hex) {
+        const res = await readContractView(CFG.contractAddress, encodeGames(gameId));
+        if (!res || res === '0x') return;
+        hex = res;
+      }
+      if (typeof hex === 'string' && hex.startsWith('0x')) {
+        hex = hex.slice(2);
+      }
+
+      const sessionKeyFromChain = '0x' + hex.slice(88, 128);
+      const board = BigInt('0x' + hex.slice(128, 192));
+      const turn = parseInt(hex.slice(192, 256), 16);
+      const status = parseInt(hex.slice(256, 320), 16);
+      const lastMoveAt = BigInt('0x' + hex.slice(320, 384));
+      const escrowedFee = BigInt('0x' + hex.slice(384, 448));
+
+      if (status !== 0) {
+        removeSessionKey(CFG.chainId, CFG.contractAddress, this.walletAddress, gameId);
+        return;
+      }
+
+      this.rankedGameId = BigInt(gameId);
+      this.isRankedGame = true;
+      this.gameMode = 'ranked';
+      this.isGameOver = false;
+      this.rankedEndedOnChain = false;
+      if (escrowedFee > 0n) this.currentGameFeeWei = escrowedFee;
+      if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
+      if (this.selectMode) this.selectMode.value = 'ranked';
+      this.enterRankedMode();
+
+      // Decode boards
+      const boardA = board & ((1n << 42n) - 1n);
+      const boardB = (board >> 42n) & ((1n << 42n) - 1n);
+      this.boardA = boardA;
+      this.boardB = boardB;
+      this.turn = turn;
+      this.isGameOver = false;
+
+      // Count moves and repaint board
+      let moves = 0;
+      for (let i = 0; i < 42; i++) {
+        const cell = this.cellElements[i];
+        cell.innerHTML = '';
+        cell.classList.remove('winning-cell');
+        const row = Math.floor(i / 7);
+        if ((boardA >> BigInt(i)) & 1n) {
+          this.renderStone(i, row, 0);
+          moves++;
+        } else if ((boardB >> BigInt(i)) & 1n) {
+          this.renderStone(i, row, 1);
+          moves++;
+        }
+      }
+      this.moveCount = moves;
+      this.statMovesCount.textContent = moves.toString();
+
+      // UI updates
+      if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'none';
+      if (this.rankedGameInfo) this.rankedGameInfo.style.display = 'flex';
+      const gIdEl = document.getElementById('rankedGameId');
+      if (gIdEl) gIdEl.textContent = gameId.toString();
+      if (this.statGameId) this.statGameId.textContent = gameId.toString();
+
+      // Load session key from localStorage
+      const priv = loadSessionKey(CFG.chainId, CFG.contractAddress, this.walletAddress, gameId);
+      if (priv) {
+        this.sessionPrivateKey = priv;
+        this.sessionAccount = privateKeyToAccount(priv);
+        this.sessionKeyAddr = this.sessionAccount.address;
+        if (this.sessionKeyAddrDisplay) {
+          this.sessionKeyAddrDisplay.textContent = `${this.sessionKeyAddr.slice(0, 6)}…${this.sessionKeyAddr.slice(-4)}`;
+          this.sessionKeyAddrDisplay.title = this.sessionKeyAddr;
+        }
+        await this.updateSessionKeyBalance();
+      } else {
+        this.sessionPrivateKey = null;
+        this.sessionAccount = null;
+        this.sessionKeyAddr = sessionKeyFromChain;
+        if (this.sessionKeyAddrDisplay) {
+          this.sessionKeyAddrDisplay.textContent = `${sessionKeyFromChain.slice(0, 6)}…${sessionKeyFromChain.slice(-4)}`;
+          this.sessionKeyAddrDisplay.title = sessionKeyFromChain;
+        }
+        if (this.sessionKeyBalanceDisplay) {
+          this.sessionKeyBalanceDisplay.textContent = 'Wallet fallback';
+        }
+      }
+
+      // Verification source display & Last Move derivation
+      const lastMove = await this.deriveLastMoveOnResume(gameId, boardA, boardB, turn);
+      if (lastMove) {
+        this.updateVerificationCard(lastMove.col, lastMove.player, 'on-chain');
+      } else {
+        this.updateVerificationCard(null, null, 'on-chain');
+      }
+
+      if (turn === 0) {
+        // Human's turn: unlock board
+        this.rankedStatusMsg.textContent = `Game #${gameId} resumed! Your turn.`;
+        this.updatePickersAvailability();
+        this.updateStatus();
+        if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
+      } else {
+        // Bot's turn: show waiting status and start timeout watcher
+        this.rankedStatusMsg.textContent = `Game #${gameId} resumed — waiting for bot operator...`;
+        this.updatePickersAvailability();
+        this.updateStatus();
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const elapsed = nowSec - Number(lastMoveAt);
+        const timeoutSec = CFG.botTimeoutSec || 600;
+
+        if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'flex';
+        if (elapsed >= timeoutSec) {
+          if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'inline-block';
+          if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = '🚨 Bot operator is offline (10m timeout reached). You can claim your 100% refund!';
+        } else {
+          if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = '⏳ Waiting for bot operator move... (Refund available if inactive for 10m)';
+        }
+
+        this.watchForBotMove();
+      }
+    } catch (err) {
+      console.error('resumeGame error:', err);
     }
   }
 
@@ -931,6 +2044,7 @@ class ConnectFourApp {
     this.boardB = 0n;
     this.turn = 0;
     this.isGameOver = false;
+    this.rankedEndedOnChain = false;
     this.isBotThinking = false;
     this.moveCount = 0;
     this.winningCells = [];
@@ -938,6 +2052,10 @@ class ConnectFourApp {
 
     this.statMovesCount.textContent = '0';
     this.btnInspectMove.style.display = 'none';
+    if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
+    if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
+    if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'none';
+    if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'none';
 
     // Clear board DOM
     for (let i = 0; i < 42; i++) {
@@ -948,6 +2066,7 @@ class ConnectFourApp {
 
     if (!keepRankedState) {
       this.isRankedGame = false;
+      this.currentGameFeeWei = null;
     }
 
     this.updatePickersAvailability();
@@ -955,13 +2074,18 @@ class ConnectFourApp {
   }
 
   updatePickersAvailability() {
+    const isLockedRanked = (this.gameMode === 'ranked' && (!this.isRankedGame || this.rankedGameId === null));
+    if (this.boardLockOverlay) {
+      this.boardLockOverlay.style.display = isLockedRanked ? 'flex' : 'none';
+    }
+
     const occ = this.boardA | this.boardB;
     for (let c = 0; c < COLS; c++) {
       const topCell = cellIndex(c, 5);
       const isFull  = ((occ >> BigInt(topCell)) & 1n) !== 0n;
       const btn     = this.columnPickers.querySelector(`[data-col="${c}"]`);
       if (btn) {
-        btn.disabled = isFull || this.isGameOver || this.isBotThinking;
+        btn.disabled = isLockedRanked || isFull || this.isGameOver || this.isBotThinking;
         // In ranked mode, disable during bot turn (waiting for operator)
         if (this.isRankedGame && this.turn === 1) btn.disabled = true;
       }
@@ -993,6 +2117,7 @@ class ConnectFourApp {
   }
 
   handleColumnClick(col) {
+    if (this.gameMode === 'ranked' && (!this.isRankedGame || this.rankedGameId === null)) return;
     if (this.isGameOver || this.isBotThinking) return;
     if ((this.gameMode === 'human-vs-bot' || this.isRankedGame) && this.turn === 1) return;
 
@@ -1001,6 +2126,7 @@ class ConnectFourApp {
 
   async executeMove(col) {
     if (this.isGameOver) return;
+    if (this.gameMode === 'ranked' && (!this.isRankedGame || this.rankedGameId === null)) return;
 
     const currentTurn = this.turn;
     const isBot = !this.isRankedGame && this.gameMode === 'human-vs-bot' && currentTurn === 1;
@@ -1024,8 +2150,11 @@ class ConnectFourApp {
 
     // For ranked mode human moves: submit on-chain (async, but show optimistic UI immediately)
     if (this.isRankedGame && currentTurn === 0) {
+      this.isSubmittingMove = true;
+      const isFinalMove = !!(moveRes.win || moveRes.draw);
       // Submit tx in background — UI updates optimistically
-      this.submitRankedMove(col).then(ok => {
+      this.submitRankedMove(col, false, { allowFinalMove: isFinalMove }).then(ok => {
+        this.isSubmittingMove = false;
         if (!ok) {
           // Revert optimistic update
           this.boardA = this.boardA;
@@ -1073,30 +2202,36 @@ class ConnectFourApp {
     this.badgeSource.textContent = `Verified: ${badgeText}`;
     this.btnInspectMove.style.display = 'inline-block';
 
+    const moverLabel = currentTurn === 0 ? 'You' : (this.isRankedGame ? 'Bot' : (this.gameMode === 'two-player' ? 'Player B' : 'Bot'));
+    this.updateVerificationCard(col, moverLabel, moveRes.source);
+
     // Animate stone drop
     this.renderStone(placedCell, row, currentTurn);
 
     // Check game over
     if (moveRes.win) {
-      this.isGameOver = true;
-      this.highlightWinningLine(currentTurn);
-      let winnerName;
       if (this.isRankedGame) {
-        winnerName = currentTurn === 0 ? '🏆 You Win!' : 'Bot Wins';
-        if (currentTurn === 0) this.rankedStatusMsg.textContent = '🏆 You won! Wins recorded on-chain.';
+        await this.finalizeRankedGameOver(currentTurn === 0 ? 1 : 2, { fromChain: false });
       } else {
-        winnerName = currentTurn === 0 ? 'Player A (Red)' : (this.gameMode === 'human-vs-bot' ? 'Bot (Yellow)' : 'Player B (Yellow)');
+        this.isGameOver = true;
+        this.highlightWinningLine(currentTurn);
+        const winnerName = currentTurn === 0 ? 'Player A (Red)' : (this.gameMode === 'human-vs-bot' ? 'Bot (Yellow)' : 'Player B (Yellow)');
+        this.statusMessage.textContent = `🎉 ${winnerName} Wins!`;
+        this.updatePickersAvailability();
+        this.updateStatus();
       }
-      this.statusMessage.textContent = `🎉 ${winnerName} Wins!`;
-      this.updatePickersAvailability();
       return;
     }
 
     if (moveRes.draw) {
-      this.isGameOver = true;
-      this.statusMessage.textContent = '🤝 Game Draw (Board Full)';
-      if (this.isRankedGame) this.rankedStatusMsg.textContent = 'Draw — recorded on-chain.';
-      this.updatePickersAvailability();
+      if (this.isRankedGame) {
+        await this.finalizeRankedGameOver(3, { fromChain: false });
+      } else {
+        this.isGameOver = true;
+        this.statusMessage.textContent = '🤝 Game Draw (Board Full)';
+        this.updatePickersAvailability();
+        this.updateStatus();
+      }
       return;
     }
 
@@ -1119,97 +2254,180 @@ class ConnectFourApp {
 
   // Poll for bot move event in ranked mode
   async watchForBotMove() {
-    if (!CFG.contractAddress || this.rankedGameId === null) return;
+    if (!CFG.contractAddress || this.rankedGameId === null || this.isGameOver) return;
+    const pollGameId = this.rankedGameId;
+
+    // Guard: if already polling for this game, wake up the sleeper for an immediate re-check instead of duplicating
+    if (this.isPollingBotMove && this.currentPollingGameId === pollGameId) {
+      if (this.wakePoller) this.wakePoller();
+      return;
+    }
+
+    this.isPollingBotMove = true;
+    this.currentPollingGameId = pollGameId;
+    const myPollerToken = ++this.botPollerToken;
+
     this.rankedStatusMsg.textContent = 'Waiting for bot operator move...';
     const botTurnStartTime = Date.now();
     const botTimeoutMs = (CFG.botTimeoutSec ? CFG.botTimeoutSec * 1000 : 600000);
+    let currentDelay = 3000;
+    let consecutiveFailureStart = null;
 
-    for (let i = 0; i < 240; i++) {
-      if (this.isGameOver) return;
-      await new Promise(r => setTimeout(r, 3000));
-
-      const elapsed = Date.now() - botTurnStartTime;
-      if (elapsed > 20000 && this.botTimeoutBar) {
-        this.botTimeoutBar.style.display = 'flex';
-        this.botTimeoutMsg.textContent = '⏳ Bot operator seems delayed or offline. Waiting for move... (Refund available if inactive for 10m)';
-        this.rankedStatusMsg.textContent = 'Bot operator seems offline or slow... waiting for on-chain move.';
-        if (this.operatorBadge) {
-          this.setOperatorBadge('delayed', 'Operator: Delayed...');
+    try {
+      while (true) {
+        if (this.botPollerToken !== myPollerToken) return;
+        if (this.isGameOver) {
+          this.isPollingBotMove = false;
+          return;
         }
-      }
-      if (elapsed >= botTimeoutMs && this.btnClaimBotRefund) {
-        this.btnClaimBotRefund.style.display = 'inline-block';
-        this.botTimeoutMsg.textContent = '🚨 Bot operator is offline (10m timeout reached). You can now claim your 100% refund!';
-        this.rankedStatusMsg.textContent = 'Operator offline — 100% refund available.';
-        if (this.operatorBadge) {
-          this.setOperatorBadge('offline', 'Operator: Offline');
-        }
-      }
-
-      try {
-        // Read game.turn from contract using generated games(uint256) selector (0x117a5b90)
-        const data = encodeGames(this.rankedGameId);
-        const result = await readContractView(CFG.contractAddress, data);
-        if (!result || result === '0x') continue;
-
-        // Decode: (address human, address sessionKey, uint256 board, uint8 turn, uint8 status, ...)
-        const hex = result.slice(2);
-        const turn = parseInt(hex.slice(192, 256), 16); // slot 3
-        const status = parseInt(hex.slice(256, 320), 16); // slot 4
-
-        if (status !== 0) {
-          // Game ended on-chain
-          this.isGameOver = true;
-          this.statusMessage.textContent = status === 1 ? '🎉 You Win! (on-chain)' :
-                                           status === 2 ? 'Bot Wins (on-chain)' :
-                                           status === 3 ? '🤝 Draw (on-chain)' :
-                                           status === 5 ? 'Game Voided (Refunded)' : 'Game Over';
-          this.rankedStatusMsg.textContent = status === 5 ? 'Game voided — fee refunded.' : 'Game ended on-chain.';
-          if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
-          this.updatePickersAvailability();
+        if (!this.isRankedGame || this.gameMode !== 'ranked' || this.rankedGameId !== pollGameId) {
+          this.isPollingBotMove = false;
           return;
         }
 
-        if (turn === 0) {
-          // Bot has moved — read new board
+        // Sleep with wake-up support
+        await new Promise(resolve => {
+          let timer = null;
+          const onWake = () => {
+            if (timer) clearTimeout(timer);
+            this.wakePoller = null;
+            resolve();
+          };
+          this.wakePoller = onWake;
+          timer = setTimeout(() => {
+            this.wakePoller = null;
+            resolve();
+          }, currentDelay);
+        });
+
+        if (this.botPollerToken !== myPollerToken) return;
+        if (this.isGameOver) {
+          this.isPollingBotMove = false;
+          return;
+        }
+        if (!this.isRankedGame || this.gameMode !== 'ranked' || this.rankedGameId !== pollGameId) {
+          this.isPollingBotMove = false;
+          return;
+        }
+
+        const elapsed = Date.now() - botTurnStartTime;
+        if (elapsed > 20000 && this.botTimeoutBar) {
+          this.botTimeoutBar.style.display = 'flex';
+          this.botTimeoutMsg.textContent = '⏳ Bot operator seems delayed or offline. Waiting for move... (Refund available if inactive for 10m)';
+          this.rankedStatusMsg.textContent = 'Bot operator seems offline or slow... waiting for on-chain move.';
+          if (this.operatorBadge) {
+            this.setOperatorBadge('delayed', 'Operator: Delayed...');
+          }
+        }
+        if (elapsed >= botTimeoutMs && this.btnClaimBotRefund) {
+          this.btnClaimBotRefund.style.display = 'inline-block';
+          this.botTimeoutMsg.textContent = '🚨 Bot operator is offline (10m timeout reached). You can now claim your 100% refund!';
+          this.rankedStatusMsg.textContent = 'Operator offline — 100% refund available.';
+          if (this.operatorBadge) {
+            this.setOperatorBadge('offline', 'Operator: Offline');
+          }
+        }
+
+        let result;
+        try {
+          // Read game state from contract using generated games(uint256) selector
+          const data = encodeGames(pollGameId);
+          result = await readContractView(CFG.contractAddress, data);
+          // Reset failure tracking and delay on successful RPC call
+          consecutiveFailureStart = null;
+          currentDelay = 3000;
+          if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'none';
+        } catch (e) {
+          console.warn('watchForBotMove RPC error, retrying:', e);
+          if (consecutiveFailureStart === null) {
+            consecutiveFailureStart = Date.now();
+          } else if (Date.now() - consecutiveFailureStart >= 30000) {
+            // Visible fallback after 30 seconds of failures
+            if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'flex';
+            if (this.botTimeoutMsg) {
+              this.botTimeoutMsg.textContent = '⚠️ Network or RPC connection issues. Retrying in background...';
+            }
+            if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'inline-block';
+          }
+          // Short backoff on error: 1.5s -> 3s -> max 6s (never stop polling silently)
+          currentDelay = Math.min(currentDelay + 1500, 6000);
+          continue;
+        }
+
+        if (!result || result === '0x' || result.length < 66) continue;
+
+        try {
+          // Decode: (address human, address sessionKey, uint256 board, uint8 turn, uint8 status, uint256 lastMoveAt, ...)
+          const hex = result.slice(2);
           const board = BigInt('0x' + hex.slice(128, 192)); // slot 2
+          const turn = parseInt(hex.slice(192, 256), 16); // slot 3
+          const status = parseInt(hex.slice(256, 320), 16); // slot 4
+          const lastMoveAt = BigInt('0x' + hex.slice(320, 384)); // slot 5
+          const escrowedFee = hex.length >= 448 ? BigInt('0x' + hex.slice(384, 448)) : 0n;
+          if (escrowedFee > 0n) {
+            this.currentGameFeeWei = escrowedFee;
+          }
+
           const newA = board & ((1n << 42n) - 1n);
           const newB = (board >> 42n) & ((1n << 42n) - 1n);
 
-          // Find the new stone placed by bot
-          const diffB = newB ^ this.boardB;
-          let botCell = -1;
-          for (let j = 0; j < 42; j++) {
-            if ((diffB >> BigInt(j)) & 1n) { botCell = j; break; }
+          // If human transaction is still being mined in the background,
+          // ignore on-chain state until human move is reflected on-chain
+          if (this.isSubmittingMove && newA !== this.boardA) {
+            continue;
           }
 
-          if (botCell >= 0) {
-            const botRow = Math.floor(botCell / 7);
-            this.renderStone(botCell, botRow, 1);
-            this.boardA = newA;
-            this.boardB = newB;
-            this.moveCount++;
-            this.statMovesCount.textContent = this.moveCount.toString();
-            this.badgeSource.textContent = 'Verified: on-chain (TapeOut circuit)';
+          // Detect new disc placed by bot by comparing board before and after
+          const diffB = newB ^ this.boardB;
+          if (diffB !== 0n) {
+            let botCell = -1;
+            for (let j = 0; j < 42; j++) {
+              if ((diffB >> BigInt(j)) & 1n) { botCell = j; break; }
+            }
 
+            if (botCell >= 0) {
+              const botRow = Math.floor(botCell / 7);
+              const botCol = botCell % 7;
+              this.renderStone(botCell, botRow, 1);
+              this.boardA = newA;
+              this.boardB = newB;
+              this.moveCount++;
+              this.statMovesCount.textContent = this.moveCount.toString();
+
+              // Update verification card without a page refresh
+              this.updateVerificationCard(botCol, 'Bot', 'on-chain');
+            }
+          }
+
+          if (status !== 0) {
+            // Game ended on-chain
+            await this.finalizeRankedGameOver(status, { fromChain: true, feeWei: escrowedFee });
+            return;
+          }
+
+          if (turn === 0 && !this.isSubmittingMove) {
+            // Bot has moved — update board, turn indicator, status line, unlock pickers
             this.turn = 0;
+            this.isPollingBotMove = false;
             this.rankedStatusMsg.textContent = 'Bot moved — your turn!';
             if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
             this.updatePickersAvailability();
             this.updateStatus();
+            return;
           }
-          return;
+        } catch (decodeErr) {
+          console.warn('watchForBotMove decode error:', decodeErr);
         }
-      } catch (e) {
-        console.warn('watchForBotMove poll error:', e);
+      }
+    } finally {
+      if (this.botPollerToken === myPollerToken) {
+        this.isPollingBotMove = false;
       }
     }
-    this.rankedStatusMsg.textContent = 'Bot move timeout — operator is offline. You can claim a refund.';
-    if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'inline-block';
   }
 
   async handleClaimBotRefund() {
-    if (!this.walletAddress || this.rankedGameId === null) return;
+    if (this.isGameOver || !this.walletAddress || this.rankedGameId === null) return;
     try {
       this.btnClaimBotRefund.disabled = true;
       this.botTimeoutMsg.textContent = 'Simulating and submitting refund transaction...';
@@ -1223,20 +2441,13 @@ class ConnectFourApp {
       this.rankedTxPanel.style.display = 'flex';
       this.rankedTxStatus.textContent = 'claiming refund...';
       await waitForReceipt(txHash);
-      this.rankedTxStatus.textContent = 'refunded';
-      this.rankedStatusMsg.textContent = 'Game voided — 100% fee refunded to your wallet!';
-      this.isGameOver = true;
-      this.statusMessage.textContent = 'Game Refunded (Bot Inactive)';
-      if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
-      this.updatePickersAvailability();
+      await this.finalizeRankedGameOver(5, { fromChain: true });
     } catch (err) {
       console.error('Claim refund failed:', err);
       if (err.isUserRejection) {
         this.botTimeoutMsg.textContent = 'Refund transaction canceled in wallet.';
-      } else if (err.isSimulationRevert || err.isSimulationError) {
-        this.botTimeoutMsg.textContent = err.revertReason || err.message;
       } else {
-        this.botTimeoutMsg.textContent = `Refund failed: ${err.message}`;
+        this.botTimeoutMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'refund' });
       }
       this.btnClaimBotRefund.disabled = false;
     }
