@@ -1,7 +1,8 @@
 // bot/operator.ts
 // TapeFour Bot Operator Service
 // State-driven ranked bot operator: scans game state on-chain, computes moves,
-// simulates execution, and submits playBotMove with nonce tracking and gas margins.
+// simulates execution, and submits playBotMove with receipt timeouts, pending nonce
+// recovery, gas bumps, 45s watchdog, RPC rotation, and 30s heartbeat monitoring.
 //
 // Key read from BOT_OPERATOR_KEY in .env — NEVER committed or logged.
 //
@@ -12,69 +13,24 @@
 import { readFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { createPublicClient, createWalletClient, http, parseAbi } from 'viem';
+import { createPublicClient, createWalletClient, formatEther, http, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { selectBotMove, type Difficulty } from './minimax.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const DRY_RUN = process.argv.includes('--dry-run');
+// ---- Constants & Defaults --------------------------------------------------
+export const DEFAULT_RPC_URL = 'https://rpc.xlayer.tech';
+export const SCAN_INTERVAL_MS = 3_000;
+export const HEARTBEAT_INTERVAL_MS = 30_000;
+export const RECEIPT_TIMEOUT_MS = 60_000;
+export const WATCHDOG_TIMEOUT_MS = 45_000;
+export const RPC_REQUEST_TIMEOUT_MS = 15_000;
+export const MAX_SCAN_DEPTH = 200n;
+export const BASE_SAFETY_GAS = 4_500_000n; // ~3.5M required by TapeOut circuit eval + margin
+export const LOW_BALANCE_WARNING_WEI = 3_000_000_000_000_000n; // 0.003 OKB
 
-// ---- Config ----------------------------------------------------------------
-function loadDotEnv(filepath: string): Record<string, string> {
-  if (!existsSync(filepath)) return {};
-  return Object.fromEntries(
-    readFileSync(filepath, 'utf8').split('\n')
-      .flatMap(line => {
-        const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/);
-        return m ? [[m[1], m[2].trim().replace(/^["']|["']$/g, '')]] : [];
-      })
-  );
-}
-const env = loadDotEnv(join(__dirname, '../.env'));
-
-const RPC_URL         = process.env.XLAYER_RPC_URL   ?? env.XLAYER_RPC_URL   ?? 'https://rpc.xlayer.tech';
-const OPERATOR_KEY    = process.env.BOT_OPERATOR_KEY ?? env.BOT_OPERATOR_KEY;
-let CONTRACT_ADDR     = process.env.TAPEFOUR_ADDRESS ?? env.TAPEFOUR_ADDRESS;
-
-if (!CONTRACT_ADDR && existsSync(join(__dirname, '../deployments.json'))) {
-  try {
-    const d = JSON.parse(readFileSync(join(__dirname, '../deployments.json'), 'utf8'));
-    if (d.tapeFour) CONTRACT_ADDR = d.tapeFour;
-  } catch {}
-}
-
-const DIFFICULTY      = (process.env.BOT_DIFFICULTY  ?? env.BOT_DIFFICULTY  ?? 'medium') as Difficulty;
-
-// Scan parameters
-const SCAN_INTERVAL_MS = 3000;
-const HEARTBEAT_INTERVAL_MS = 30000;
-const MAX_SCAN_DEPTH = 200n;
-const BASE_SAFETY_GAS = 4500000n; // ~3.5M required by TapeOut circuit eval + margin
-
-if (!OPERATOR_KEY) {
-  console.error('[operator] ERROR: BOT_OPERATOR_KEY not set in .env');
-  process.exit(1);
-}
-if (!CONTRACT_ADDR) {
-  console.error('[operator] ERROR: TAPEFOUR_ADDRESS not set in .env');
-  process.exit(1);
-}
-
-// ---- Chain setup -----------------------------------------------------------
-const formattedKey = (OPERATOR_KEY.startsWith('0x') ? OPERATOR_KEY : `0x${OPERATOR_KEY}`) as `0x${string}`;
-const account = privateKeyToAccount(formattedKey);
-const chain = {
-  id: 196,
-  name: 'X Layer',
-  nativeCurrency: { name: 'OKB', symbol: 'OKB', decimals: 18 },
-  rpcUrls: { default: { http: [RPC_URL] } },
-};
-const pub = createPublicClient({ chain: chain as any, transport: http(RPC_URL) });
-const wal = createWalletClient({ account, chain: chain as any, transport: http(RPC_URL) });
-
-// ---- ABI -------------------------------------------------------------------
-const ABI = parseAbi([
+export const ABI = parseAbi([
   'event MovePlayed(uint256 indexed gameId, uint8 col, uint8 turn, uint256 newBoard)',
   'event GameEnded(uint256 indexed gameId, uint8 status, address winner)',
   'function gameCount() view returns (uint256)',
@@ -85,290 +41,874 @@ const ABI = parseAbi([
 
 const BOARD_MASK = (1n << 42n) - 1n;
 
-function log(msg: string) {
-  console.log(`[${new Date().toISOString()}] [operator] ${msg}`);
+// ---- Helpers ---------------------------------------------------------------
+export function loadDotEnv(filepath: string): Record<string, string> {
+  if (!existsSync(filepath)) return {};
+  return Object.fromEntries(
+    readFileSync(filepath, 'utf8').split('\n')
+      .flatMap(line => {
+        const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/);
+        return m ? [[m[1], m[2].trim().replace(/^["']|["']$/g, '')]] : [];
+      })
+  );
 }
 
-// ---- State tracking --------------------------------------------------------
-// Set of gameIds currently being processed or waiting for receipt
-const inFlight = new Set<bigint>();
-// Games known to be active that we track persistently across scans
-const trackedGames = new Set<bigint>();
-
-// Mutex to serialize state scans and prevent race conditions
-let isScanning = false;
-let lastHeartbeatAt = 0;
-
-// ---- Process a bot move for a game -----------------------------------------
-export async function processBotMove(gameId: bigint): Promise<void> {
-  if (inFlight.has(gameId)) {
-    log(`Game ${gameId}: already in flight, skipping`);
-    return;
-  }
-  inFlight.add(gameId);
-
-  try {
-    // 1. Read fresh game state from chain
-    const g = await pub.readContract({
-      address: CONTRACT_ADDR as `0x${string}`,
-      abi: ABI,
-      functionName: 'games',
-      args: [gameId],
-    }) as readonly [string, string, bigint, number, number, bigint, bigint];
-
-    const [human, , board, turn, status] = g;
-
-    if (status !== 0) {
-      log(`Game ${gameId}: status=${status} (not active), skipping`);
-      trackedGames.delete(gameId);
-      return;
-    }
-    if (turn !== 1) {
-      log(`Game ${gameId}: turn=${turn} (not bot turn), skipping`);
-      // Keep in trackedGames so we notice when human moves
-      trackedGames.add(gameId);
-      return;
-    }
-
-    trackedGames.add(gameId);
-    log(`Game ${gameId}: found bot turn (human=${human})`);
-
-    // 2. Decode packed board layout
-    // Contract packed representation:
-    // boardA = board & BOARD_MASK (human = player 0)
-    // boardB = (board >> 42) & BOARD_MASK (bot = player 1)
-    const boardA = board & BOARD_MASK;
-    const boardB = (board >> 42n) & BOARD_MASK;
-
-    // 3. Compute bot move using minimax engine
-    log(`Game ${gameId}: computing bot move from board (difficulty=${DIFFICULTY})`);
-    const col = selectBotMove(boardA, boardB, 1 /* bot is player B */, DIFFICULTY);
-    log(`Game ${gameId}: bot chose col=${col}`);
-
-    if (DRY_RUN) {
-      log(`[DRY-RUN] Game ${gameId}: would simulate and call playBotMove(gameId=${gameId}, col=${col}). Skipping transaction.`);
-      return;
-    }
-
-    // 4. Preflight simulation with eth_call
-    log(`Game ${gameId}: simulating playBotMove(gameId=${gameId}, col=${col}) from ${account.address}`);
-    try {
-      await pub.simulateContract({
-        address: CONTRACT_ADDR as `0x${string}`,
-        abi: ABI,
-        functionName: 'playBotMove',
-        args: [gameId, col],
-        account: account.address,
-      });
-    } catch (simErr: any) {
-      const reason = simErr?.shortMessage || simErr?.message || String(simErr);
-      log(`Game ${gameId}: simulation reverted: ${reason}. Skipping.`);
-      return;
-    }
-
-    // 5. Estimate gas with safety margin
-    let gasLimit: bigint = BASE_SAFETY_GAS;
-    try {
-      const estimated = await pub.estimateContractGas({
-        address: CONTRACT_ADDR as `0x${string}`,
-        abi: ABI,
-        functionName: 'playBotMove',
-        args: [gameId, col],
-        account: account.address,
-      });
-      // Add 25% safety buffer above RPC estimate
-      const buffered = (estimated * 125n) / 100n;
-      gasLimit = buffered > BASE_SAFETY_GAS ? buffered : BASE_SAFETY_GAS;
-      log(`Game ${gameId}: estimated gas=${estimated}, using gasLimit=${gasLimit}`);
-    } catch (gasErr) {
-      log(`Game ${gameId}: estimateContractGas failed, falling back to default gasLimit=${gasLimit}`);
-    }
-
-    // 6. Submit transaction with fresh nonce
-    let nonce: number | undefined;
-    try {
-      nonce = await pub.getTransactionCount({
-        address: account.address,
-        blockTag: 'pending',
-      });
-    } catch (nonceErr) {
-      log(`Game ${gameId}: warning: failed to get pending nonce (${nonceErr}), letting viem manage nonce`);
-    }
-
-    log(`Game ${gameId}: sending playBotMove tx (nonce=${nonce ?? 'auto'}, gasLimit=${gasLimit})...`);
-    const hash = await wal.writeContract({
-      address: CONTRACT_ADDR as `0x${string}`,
-      abi: ABI,
-      functionName: 'playBotMove',
-      args: [gameId, col],
-      gas: gasLimit,
-      ...(nonce !== undefined ? { nonce } : {}),
-    });
-
-    log(`Game ${gameId}: submitted playBotMove tx hash=${hash}`);
-
-    // 7. Wait for receipt before releasing inFlight
-    const rc = await pub.waitForTransactionReceipt({ hash });
-    if (rc.status === 'success') {
-      log(`Game ${gameId}: bot move confirmed on-chain (block=${rc.blockNumber}, gasUsed=${rc.gasUsed})`);
-    } else {
-      log(`Game ${gameId}: bot move tx reverted on-chain (status=${rc.status})`);
-    }
-  } catch (err: any) {
-    const msg = err?.shortMessage || err?.message || String(err);
-    if (msg.includes('not bot turn') || msg.includes('not active')) {
-      log(`Game ${gameId}: skipped (${msg})`);
-      trackedGames.delete(gameId);
-    } else {
-      log(`Game ${gameId}: ERROR: ${msg}`);
-    }
-  } finally {
-    inFlight.delete(gameId);
-  }
-}
-
-// ---- State-driven scanner --------------------------------------------------
-export async function scanState(): Promise<void> {
-  if (isScanning) return;
-  isScanning = true;
-
-  try {
-    const totalCount = await pub.readContract({
-      address: CONTRACT_ADDR as `0x${string}`,
-      abi: ABI,
-      functionName: 'gameCount',
-    }) as bigint;
-
-    // Scan recent window: last 200 games, or all if total < 200
-    const startId = totalCount > MAX_SCAN_DEPTH ? totalCount - MAX_SCAN_DEPTH : 0n;
-    const candidates = new Set<bigint>(trackedGames);
-
-    for (let id = startId; id < totalCount; id++) {
-      candidates.add(id);
-    }
-
-    // Process candidate games sequentially to avoid nonce race conditions
-    for (const gameId of candidates) {
-      if (inFlight.has(gameId)) continue;
-
-      try {
-        const g = await pub.readContract({
-          address: CONTRACT_ADDR as `0x${string}`,
-          abi: ABI,
-          functionName: 'games',
-          args: [gameId],
-        }) as readonly [string, string, bigint, number, number, bigint, bigint];
-
-        const [, , , turn, status] = g;
-
-        if (status === 0) {
-          trackedGames.add(gameId);
-          if (turn === 1) {
-            await processBotMove(gameId);
-          }
-        } else {
-          trackedGames.delete(gameId);
-        }
-      } catch (gameErr: any) {
-        log(`Game ${gameId}: failed to read game state: ${gameErr?.message || gameErr}`);
+export function parseRpcUrls(rpcUrlsRaw?: string, fallbackUrl?: string): string[] {
+  const list: string[] = [];
+  if (rpcUrlsRaw) {
+    for (const part of rpcUrlsRaw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed && !list.includes(trimmed)) {
+        list.push(trimmed);
       }
     }
-
-    // Heartbeat log every 30 seconds
-    const now = Date.now();
-    if (now - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
-      lastHeartbeatAt = now;
-      const blockNum = await pub.getBlockNumber();
-      log(`[HEARTBEAT] block=${blockNum}, scanned=${candidates.size} games (tracked=${trackedGames.size}, total=${totalCount})`);
+  }
+  if (fallbackUrl) {
+    const trimmed = fallbackUrl.trim();
+    if (trimmed && !list.includes(trimmed)) {
+      list.push(trimmed);
     }
-  } catch (err: any) {
-    log(`scanState error: ${err?.message || err}`);
-  } finally {
-    isScanning = false;
+  }
+  if (list.length === 0) {
+    list.push(DEFAULT_RPC_URL);
+  }
+  return list;
+}
+
+export function redactUrl(url: string): string {
+  return url.replace(/:\/\/[^/@]*@/, '://***@');
+}
+
+function getErrText(err: any): string {
+  return String(err?.shortMessage || err?.details || err?.message || err || '');
+}
+
+export function isContractRevertError(err: any): boolean {
+  if (err?.walk?.((e: any) => e?.name === 'ContractFunctionRevertedError')) {
+    return true;
+  }
+  const lower = getErrText(err).toLowerCase();
+  return (
+    lower.includes('execution reverted') ||
+    lower.includes('not bot turn') ||
+    lower.includes('not active') ||
+    lower.includes('not bot operator') ||
+    lower.includes('col out of range') ||
+    lower.includes('move invalid') ||
+    lower.includes('week locked')
+  );
+}
+
+export function isNonceOrReplacementError(err: any): { match: boolean; isNonceTooLow: boolean } {
+  const lower = getErrText(err).toLowerCase();
+  const isNonceTooLow =
+    lower.includes('nonce too low') ||
+    lower.includes('nonce has already been used');
+  const isReplacement =
+    lower.includes('replacement underpriced') ||
+    lower.includes('replacement transaction underpriced') ||
+    lower.includes('already known') ||
+    lower.includes('known transaction') ||
+    lower.includes('transaction underpriced');
+  return { match: isNonceTooLow || isReplacement, isNonceTooLow };
+}
+
+export function isDroppedOrTimeoutReceiptError(err: any): boolean {
+  const name = String(err?.name || '');
+  const lower = getErrText(err).toLowerCase();
+  return (
+    name === 'WaitForTransactionReceiptTimeoutError' ||
+    name === 'TransactionReceiptNotFoundError' ||
+    name === 'TransactionNotFoundError' ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('dropped') ||
+    lower.includes('receipt could not be found') ||
+    lower.includes('transaction not found')
+  );
+}
+
+// ---- Client Interfaces -----------------------------------------------------
+export interface PublicRpcClient {
+  getBlockNumber(): Promise<bigint>;
+  getBalance(args: { address: `0x${string}` }): Promise<bigint>;
+  getCode(args: { address: `0x${string}` }): Promise<`0x${string}` | undefined>;
+  getGasPrice(): Promise<bigint>;
+  getTransactionCount(args: { address: `0x${string}`; blockTag?: 'pending' | 'latest' }): Promise<number>;
+  readContract(args: any): Promise<any>;
+  simulateContract(args: any): Promise<any>;
+  estimateContractGas(args: any): Promise<bigint>;
+  getLogs(args: any): Promise<any[]>;
+  waitForTransactionReceipt(args: { hash: `0x${string}`; timeout?: number }): Promise<{
+    status: string;
+    blockNumber?: bigint;
+    gasUsed?: bigint;
+  }>;
+}
+
+export interface WalletRpcClient {
+  writeContract(args: any): Promise<`0x${string}`>;
+}
+
+export interface RpcEndpoint {
+  url: string;
+  pub: PublicRpcClient;
+  wal: WalletRpcClient;
+}
+
+export interface InFlightEntry {
+  gameId: bigint;
+  txHash?: `0x${string}`;
+  startedAt: number;
+  expiresAt: number;
+  nonce?: number;
+}
+
+export interface BotOperatorOptions {
+  contractAddress: `0x${string}`;
+  operatorAddress: `0x${string}`;
+  endpoints: RpcEndpoint[];
+  difficulty?: Difficulty;
+  dryRun?: boolean;
+  scanIntervalMs?: number;
+  heartbeatIntervalMs?: number;
+  receiptTimeoutMs?: number;
+  watchdogTimeoutMs?: number;
+  rpcRetryBackoffMs?: number;
+  maxRpcAttempts?: number;
+  maxSendAttempts?: number;
+  sendRetryDelayMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (msg: string) => void;
+  warn?: (msg: string) => void;
+}
+
+// ---- BotOperator Service Class ---------------------------------------------
+export class BotOperator {
+  contractAddress: `0x${string}`;
+  operatorAddress: `0x${string}`;
+  endpoints: RpcEndpoint[];
+  difficulty: Difficulty;
+  dryRun: boolean;
+  scanIntervalMs: number;
+  heartbeatIntervalMs: number;
+  receiptTimeoutMs: number;
+  watchdogTimeoutMs: number;
+  rpcRetryBackoffMs: number;
+  maxRpcAttempts: number;
+  maxSendAttempts: number;
+  sendRetryDelayMs: number;
+
+  now: () => number;
+  sleepFn: (ms: number) => Promise<void>;
+  logFn: (msg: string) => void;
+  warnFn: (msg: string) => void;
+
+  currentRpcIndex = 0;
+  inFlight = new Map<bigint, InFlightEntry>();
+  trackedGames = new Set<bigint>();
+  botTurnSince = new Map<bigint, number>();
+  lastWatchdogTriggerAt = new Map<bigint, number>();
+  isScanning = false;
+  lastHeartbeatAt = 0;
+  lastEventBlock: bigint | null = null;
+  stopped = false;
+
+  constructor(opts: BotOperatorOptions) {
+    if (!opts.endpoints || opts.endpoints.length === 0) {
+      throw new Error('At least one RPC endpoint is required');
+    }
+    this.contractAddress = opts.contractAddress;
+    this.operatorAddress = opts.operatorAddress;
+    this.endpoints = opts.endpoints;
+    this.difficulty = opts.difficulty ?? 'medium';
+    this.dryRun = opts.dryRun ?? false;
+    this.scanIntervalMs = opts.scanIntervalMs ?? SCAN_INTERVAL_MS;
+    this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+    this.receiptTimeoutMs = opts.receiptTimeoutMs ?? RECEIPT_TIMEOUT_MS;
+    this.watchdogTimeoutMs = opts.watchdogTimeoutMs ?? WATCHDOG_TIMEOUT_MS;
+    this.rpcRetryBackoffMs = opts.rpcRetryBackoffMs ?? 250;
+    this.maxRpcAttempts = opts.maxRpcAttempts ?? Math.max(opts.endpoints.length * 2, 3);
+    this.maxSendAttempts = opts.maxSendAttempts ?? 4;
+    this.sendRetryDelayMs = opts.sendRetryDelayMs ?? 250;
+
+    this.now = opts.now ?? (() => Date.now());
+    this.sleepFn = opts.sleep ?? ((ms: number) => new Promise(resolve => setTimeout(resolve, ms)));
+    this.logFn = opts.log ?? ((msg: string) => {
+      console.log(`[${new Date().toISOString()}] [operator] ${msg}`);
+    });
+    this.warnFn = opts.warn ?? ((msg: string) => {
+      console.warn(`[${new Date().toISOString()}] [operator] ${msg}`);
+    });
+  }
+
+  log(msg: string) {
+    this.logFn(msg);
+  }
+
+  warn(msg: string) {
+    this.warnFn(msg);
+  }
+
+  currentEndpoint(): RpcEndpoint {
+    return this.endpoints[this.currentRpcIndex % this.endpoints.length];
+  }
+
+  rotateEndpoint(reason: string): RpcEndpoint {
+    const prev = this.currentEndpoint();
+    if (this.endpoints.length > 1) {
+      this.currentRpcIndex = (this.currentRpcIndex + 1) % this.endpoints.length;
+      const next = this.currentEndpoint();
+      this.warn(`RPC error on ${redactUrl(prev.url)} (${reason}) -> rotating to ${redactUrl(next.url)}`);
+      return next;
+    }
+    this.warn(`RPC error on ${redactUrl(prev.url)} (${reason}) -> retrying same endpoint`);
+    return prev;
+  }
+
+  async withRpcRetry<T>(opName: string, fn: (ep: RpcEndpoint) => Promise<T>): Promise<T> {
+    let lastErr: any;
+    let delayMs = this.rpcRetryBackoffMs;
+    const attempts = Math.max(this.maxRpcAttempts, this.endpoints.length);
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const ep = this.currentEndpoint();
+      try {
+        return await fn(ep);
+      } catch (err: any) {
+        lastErr = err;
+        if (isContractRevertError(err)) {
+          throw err;
+        }
+        const msg = getErrText(err);
+        if (attempt < attempts) {
+          this.rotateEndpoint(`${opName}: ${msg}`);
+          await this.sleepFn(delayMs);
+          delayMs = Math.min(delayMs * 2, 4_000);
+        } else {
+          this.warn(`RPC operation ${opName} exhausted ${attempts} attempts on ${redactUrl(ep.url)}: ${msg}`);
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  expireStaleInFlight() {
+    const currentNow = this.now();
+    for (const [gameId, entry] of this.inFlight.entries()) {
+      if (currentNow >= entry.expiresAt) {
+        this.warn(
+          `Game ${gameId}: clearing expired in-flight entry (txHash=${entry.txHash ?? 'none'}, elapsed=${currentNow - entry.startedAt}ms)`
+        );
+        this.inFlight.delete(gameId);
+      }
+    }
+  }
+
+  private async waitForReceiptWithTimeout(
+    hash: `0x${string}`,
+    gameId: bigint,
+    entry: InFlightEntry
+  ): Promise<{ status: string; blockNumber?: bigint; gasUsed?: bigint }> {
+    const deadline = this.now() + this.receiptTimeoutMs;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const receiptLoop = async () => {
+      while (true) {
+        if (this.inFlight.get(gameId) !== entry) {
+          throw new Error('In-flight entry superseded by fresh attempt');
+        }
+        const remaining = deadline - this.now();
+        if (remaining <= 0) {
+          throw new Error(`Receipt wait timed out after ${this.receiptTimeoutMs}ms for tx ${hash}`);
+        }
+        const ep = this.currentEndpoint();
+        try {
+          return await ep.pub.waitForTransactionReceipt({
+            hash,
+            timeout: remaining,
+          });
+        } catch (err: any) {
+          if (this.inFlight.get(gameId) !== entry) {
+            throw new Error('In-flight entry superseded by fresh attempt');
+          }
+          if (isDroppedOrTimeoutReceiptError(err)) {
+            throw err;
+          }
+          if (this.now() >= deadline) {
+            throw new Error(`Receipt wait timed out after ${this.receiptTimeoutMs}ms (${getErrText(err)})`);
+          }
+          this.rotateEndpoint(`waitForReceipt(${gameId}): ${getErrText(err)}`);
+          await this.sleepFn(Math.min(this.rpcRetryBackoffMs, Math.max(10, deadline - this.now())));
+        }
+      }
+    };
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Receipt wait timed out after ${this.receiptTimeoutMs}ms for tx ${hash}`));
+      }, this.receiptTimeoutMs);
+    });
+
+    try {
+      return await Promise.race([receiptLoop(), timeoutPromise]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private async readGameState(gameId: bigint): Promise<readonly [string, string, bigint, number, number, bigint, bigint]> {
+    return await this.withRpcRetry(`games(${gameId})`, (ep) =>
+      ep.pub.readContract({
+        address: this.contractAddress,
+        abi: ABI,
+        functionName: 'games',
+        args: [gameId],
+      })
+    );
+  }
+
+  private async bumpGasPrice(prevGasPrice?: bigint): Promise<bigint> {
+    let networkGasPrice = 0n;
+    try {
+      networkGasPrice = await this.withRpcRetry('getGasPrice', (ep) => ep.pub.getGasPrice());
+    } catch {}
+    const base = prevGasPrice && prevGasPrice > networkGasPrice ? prevGasPrice : networkGasPrice;
+    if (base <= 0n) return 1_000_000_000n;
+    // +20% + 1 wei satisfies standard 10%+ replacement bump thresholds across Geth/OP/XLayer
+    return (base * 120n) / 100n + 1n;
+  }
+
+  async processBotMove(gameId: bigint): Promise<void> {
+    this.expireStaleInFlight();
+
+    if (this.inFlight.has(gameId)) {
+      this.log(`Game ${gameId}: already in flight, skipping`);
+      return;
+    }
+
+    const startTime = this.now();
+    const entry: InFlightEntry = {
+      gameId,
+      startedAt: startTime,
+      // Short initial expiration while preparing/sending; extended on tx submission
+      expiresAt: startTime + this.receiptTimeoutMs,
+    };
+    this.inFlight.set(gameId, entry);
+
+    try {
+      // 1. Read fresh game state from chain
+      const g = await this.readGameState(gameId);
+      const [human, , board, turn, status] = g;
+
+      if (status !== 0) {
+        this.log(`Game ${gameId}: status=${status} (not active), skipping`);
+        this.trackedGames.delete(gameId);
+        this.botTurnSince.delete(gameId);
+        this.lastWatchdogTriggerAt.delete(gameId);
+        return;
+      }
+      if (turn !== 1) {
+        this.log(`Game ${gameId}: turn=${turn} (not bot turn), skipping`);
+        this.trackedGames.add(gameId);
+        this.botTurnSince.delete(gameId);
+        this.lastWatchdogTriggerAt.delete(gameId);
+        return;
+      }
+
+      this.trackedGames.add(gameId);
+      if (!this.botTurnSince.has(gameId)) {
+        this.botTurnSince.set(gameId, this.now());
+      }
+      this.log(`Game ${gameId}: found bot turn (human=${human})`);
+
+      // 2. Decode packed board layout
+      // Contract packed representation:
+      // boardA = board & BOARD_MASK (human = player 0)
+      // boardB = (board >> 42) & BOARD_MASK (bot = player 1)
+      const boardA = board & BOARD_MASK;
+      const boardB = (board >> 42n) & BOARD_MASK;
+
+      // 3. Compute bot move using minimax engine
+      this.log(`Game ${gameId}: computing bot move from board (difficulty=${this.difficulty})`);
+      const col = selectBotMove(boardA, boardB, 1 /* bot is player B */, this.difficulty);
+      this.log(`Game ${gameId}: bot chose col=${col}`);
+
+      if (this.dryRun) {
+        this.log(`[DRY-RUN] Game ${gameId}: would simulate and call playBotMove(gameId=${gameId}, col=${col}). Skipping transaction.`);
+        return;
+      }
+
+      // 4. Preflight simulation with eth_call
+      this.log(`Game ${gameId}: simulating playBotMove(gameId=${gameId}, col=${col}) from ${this.operatorAddress}`);
+      try {
+        await this.withRpcRetry(`simulateContract(game=${gameId})`, (ep) =>
+          ep.pub.simulateContract({
+            address: this.contractAddress,
+            abi: ABI,
+            functionName: 'playBotMove',
+            args: [gameId, col],
+            account: this.operatorAddress,
+          })
+        );
+      } catch (simErr: any) {
+        const reason = getErrText(simErr);
+        this.log(`Game ${gameId}: simulation reverted/failed: ${reason}. Clearing in-flight for retry.`);
+        if (reason.toLowerCase().includes('not active')) {
+          this.trackedGames.delete(gameId);
+          this.botTurnSince.delete(gameId);
+        }
+        return;
+      }
+
+      // 5. Estimate gas with safety margin
+      let gasLimit: bigint = BASE_SAFETY_GAS;
+      try {
+        const estimated = await this.withRpcRetry(`estimateContractGas(game=${gameId})`, (ep) =>
+          ep.pub.estimateContractGas({
+            address: this.contractAddress,
+            abi: ABI,
+            functionName: 'playBotMove',
+            args: [gameId, col],
+            account: this.operatorAddress,
+          })
+        );
+        const buffered = (estimated * 125n) / 100n;
+        gasLimit = buffered > BASE_SAFETY_GAS ? buffered : BASE_SAFETY_GAS;
+        this.log(`Game ${gameId}: estimated gas=${estimated}, using gasLimit=${gasLimit}`);
+      } catch (gasErr) {
+        this.log(`Game ${gameId}: estimateContractGas failed, falling back to default gasLimit=${gasLimit}`);
+      }
+
+      // 6. Send with pending nonce + nonce/replacement recovery
+      let lastNonce: number | undefined;
+      let lastWasNonceTooLow = false;
+      let currentGasPrice: bigint | undefined;
+
+      try {
+        currentGasPrice = await this.withRpcRetry(`getGasPrice(game=${gameId})`, (ep) => ep.pub.getGasPrice());
+      } catch {
+        // Leave undefined if initial gas price fetch fails
+      }
+
+      for (let attempt = 1; attempt <= this.maxSendAttempts; attempt++) {
+        if (this.inFlight.get(gameId) !== entry) {
+          return;
+        }
+
+        if (attempt > 1) {
+          // Verify the move didn't already confirm while retrying
+          const fresh = await this.readGameState(gameId);
+          const [, , , freshTurn, freshStatus] = fresh;
+          if (freshStatus !== 0 || freshTurn !== 1) {
+            this.log(`Game ${gameId}: already updated on-chain (status=${freshStatus}, turn=${freshTurn}), stopping retry.`);
+            if (freshStatus !== 0) this.trackedGames.delete(gameId);
+            this.botTurnSince.delete(gameId);
+            this.lastWatchdogTriggerAt.delete(gameId);
+            return;
+          }
+        }
+
+        let pendingNonce: number;
+        try {
+          pendingNonce = await this.withRpcRetry(`getPendingNonce(game=${gameId})`, (ep) =>
+            ep.pub.getTransactionCount({
+              address: this.operatorAddress,
+              blockTag: 'pending',
+            })
+          );
+        } catch (nonceErr: any) {
+          throw new Error(`Failed to fetch pending nonce: ${getErrText(nonceErr)}`);
+        }
+
+        if (lastWasNonceTooLow && lastNonce !== undefined && pendingNonce <= lastNonce) {
+          pendingNonce = lastNonce + 1;
+        }
+
+        entry.nonce = pendingNonce;
+        entry.expiresAt = this.now() + this.receiptTimeoutMs;
+
+        this.log(
+          `Game ${gameId}: sending playBotMove attempt ${attempt}/${this.maxSendAttempts} (nonce=${pendingNonce}, gasLimit=${gasLimit}${currentGasPrice !== undefined ? `, gasPrice=${currentGasPrice}` : ''})...`
+        );
+
+        let hash: `0x${string}`;
+        try {
+          const ep = this.currentEndpoint();
+          hash = await ep.wal.writeContract({
+            address: this.contractAddress,
+            abi: ABI,
+            functionName: 'playBotMove',
+            args: [gameId, col],
+            gas: gasLimit,
+            nonce: pendingNonce,
+            ...(currentGasPrice !== undefined ? { gasPrice: currentGasPrice } : {}),
+          });
+        } catch (sendErr: any) {
+          const { match: isNonceOrRepl, isNonceTooLow } = isNonceOrReplacementError(sendErr);
+          const errText = getErrText(sendErr);
+
+          if (isContractRevertError(sendErr)) {
+            throw sendErr;
+          }
+
+          if (isNonceOrRepl && attempt < this.maxSendAttempts) {
+            lastNonce = pendingNonce;
+            lastWasNonceTooLow = isNonceTooLow;
+            currentGasPrice = await this.bumpGasPrice(currentGasPrice);
+            this.warn(
+              `Game ${gameId}: send attempt ${attempt} hit "${errText}" (nonce=${pendingNonce}); refreshing pending nonce & bumping gasPrice to ${currentGasPrice}`
+            );
+            await this.sleepFn(this.sendRetryDelayMs);
+            continue;
+          }
+
+          if (!isNonceOrRepl && attempt < this.maxSendAttempts) {
+            this.rotateEndpoint(`writeContract(game=${gameId}): ${errText}`);
+            await this.sleepFn(this.rpcRetryBackoffMs);
+            continue;
+          }
+
+          throw sendErr;
+        }
+
+        // Live pending transaction submitted — track txHash and wait with timeout
+        if (this.inFlight.get(gameId) !== entry) {
+          return;
+        }
+        entry.txHash = hash;
+        entry.expiresAt = this.now() + this.receiptTimeoutMs;
+        this.log(`Game ${gameId}: submitted playBotMove tx hash=${hash}`);
+
+        // 7. Wait for receipt with explicit timeout
+        const rc = await this.waitForReceiptWithTimeout(hash, gameId, entry);
+        if (rc.status === 'success') {
+          this.log(`Game ${gameId}: bot move confirmed on-chain (block=${rc.blockNumber}, gasUsed=${rc.gasUsed})`);
+          this.botTurnSince.delete(gameId);
+          this.lastWatchdogTriggerAt.delete(gameId);
+        } else {
+          this.warn(`Game ${gameId}: bot move tx reverted on-chain (hash=${hash}, status=${rc.status}). Clearing in-flight for retry.`);
+        }
+        return;
+      }
+    } catch (err: any) {
+      const msg = getErrText(err);
+      if (msg.toLowerCase().includes('not bot turn') || msg.toLowerCase().includes('not active')) {
+        this.log(`Game ${gameId}: skipped (${msg})`);
+        if (msg.toLowerCase().includes('not active')) {
+          this.trackedGames.delete(gameId);
+        }
+        this.botTurnSince.delete(gameId);
+        this.lastWatchdogTriggerAt.delete(gameId);
+      } else {
+        this.warn(`Game ${gameId}: send/receipt failed (${msg}). Clearing in-flight for retry.`);
+      }
+    } finally {
+      if (this.inFlight.get(gameId) === entry) {
+        this.inFlight.delete(gameId);
+      }
+    }
+  }
+
+  async scanState(): Promise<void> {
+    if (this.isScanning) return;
+    this.isScanning = true;
+
+    let scannedCount = 0;
+    let waitingOnBotCount = 0;
+    let totalCount = 0n;
+
+    try {
+      this.expireStaleInFlight();
+
+      totalCount = await this.withRpcRetry('gameCount', (ep) =>
+        ep.pub.readContract({
+          address: this.contractAddress,
+          abi: ABI,
+          functionName: 'gameCount',
+        })
+      ) as bigint;
+
+      // Scan recent window: last 200 games, or all if total < 200
+      const startId = totalCount > MAX_SCAN_DEPTH ? totalCount - MAX_SCAN_DEPTH : 0n;
+      const candidates = new Set<bigint>(this.trackedGames);
+
+      for (let id = startId; id < totalCount; id++) {
+        candidates.add(id);
+      }
+      scannedCount = candidates.size;
+
+      // Process candidate games sequentially to avoid nonce race conditions
+      for (const gameId of candidates) {
+        try {
+          const g = await this.readGameState(gameId);
+          const [, , , turn, status] = g;
+
+          if (status === 0) {
+            this.trackedGames.add(gameId);
+            if (turn === 1) {
+              waitingOnBotCount++;
+              const currentNow = this.now();
+              if (!this.botTurnSince.has(gameId)) {
+                this.botTurnSince.set(gameId, currentNow);
+              }
+
+              const firstSeen = this.botTurnSince.get(gameId)!;
+              const botWaitMs = currentNow - firstSeen;
+              const lastWatchdog = this.lastWatchdogTriggerAt.get(gameId) ?? 0;
+
+              if (
+                botWaitMs >= this.watchdogTimeoutMs &&
+                currentNow - lastWatchdog >= this.watchdogTimeoutMs
+              ) {
+                this.warn(
+                  `[WATCHDOG] WARNING: Game ${gameId} has been on bot turn for ${Math.round(botWaitMs / 1000)}s without a confirmed move! Forcing fresh attempt.`
+                );
+                this.lastWatchdogTriggerAt.set(gameId, currentNow);
+                if (this.inFlight.has(gameId)) {
+                  this.inFlight.delete(gameId);
+                }
+              }
+
+              if (!this.inFlight.has(gameId)) {
+                await this.processBotMove(gameId);
+              }
+            } else {
+              this.botTurnSince.delete(gameId);
+              this.lastWatchdogTriggerAt.delete(gameId);
+            }
+          } else {
+            this.trackedGames.delete(gameId);
+            this.botTurnSince.delete(gameId);
+            this.lastWatchdogTriggerAt.delete(gameId);
+            this.inFlight.delete(gameId);
+          }
+        } catch (gameErr: any) {
+          this.warn(`Game ${gameId}: failed to read game state: ${getErrText(gameErr)}`);
+        }
+      }
+
+      // Heartbeat log every 30 seconds
+      await this.maybeLogHeartbeat(scannedCount, waitingOnBotCount, totalCount);
+    } catch (err: any) {
+      this.warn(`scanState error: ${getErrText(err)}`);
+    } finally {
+      this.isScanning = false;
+    }
+  }
+
+  async maybeLogHeartbeat(scannedCount: number, waitingOnBotCount: number, totalCount: bigint): Promise<void> {
+    const currentNow = this.now();
+    if (this.lastHeartbeatAt !== 0 && currentNow - this.lastHeartbeatAt < this.heartbeatIntervalMs) {
+      return;
+    }
+    this.lastHeartbeatAt = currentNow;
+
+    try {
+      const blockNum = await this.withRpcRetry('getBlockNumber', (ep) => ep.pub.getBlockNumber());
+      const balanceWei = await this.withRpcRetry('getBalance', (ep) =>
+        ep.pub.getBalance({ address: this.operatorAddress })
+      );
+      const balanceOkb = formatEther(balanceWei);
+      const pendingInFlight = this.inFlight.size;
+
+      this.log(
+        `[HEARTBEAT] block=${blockNum}, balance=${balanceOkb} OKB, scanned=${scannedCount}, waitingOnBot=${waitingOnBotCount}, inFlight=${pendingInFlight} (tracked=${this.trackedGames.size}, total=${totalCount})`
+      );
+
+      if (balanceWei < LOW_BALANCE_WARNING_WEI) {
+        this.warn(
+          `[WARNING] LOW OPERATOR BALANCE: ${balanceOkb} OKB is under 0.003 OKB! Top up ${this.operatorAddress} immediately.`
+        );
+      }
+    } catch (hbErr: any) {
+      this.warn(`Heartbeat error: ${getErrText(hbErr)}`);
+    }
+  }
+
+  async pollEventsTick(): Promise<void> {
+    try {
+      const curBlock = await this.withRpcRetry('events.getBlockNumber', (ep) => ep.pub.getBlockNumber());
+      if (this.lastEventBlock === null) {
+        this.lastEventBlock = curBlock;
+        return;
+      }
+      if (curBlock > this.lastEventBlock) {
+        const fromBlock = this.lastEventBlock + 1n;
+        const logs = await this.withRpcRetry('events.getLogs', (ep) =>
+          ep.pub.getLogs({
+            address: this.contractAddress,
+            event: ABI[0] as any, // MovePlayed
+            fromBlock,
+            toBlock: curBlock,
+          })
+        );
+        this.lastEventBlock = curBlock;
+        for (const ev of logs) {
+          const args = ev.args as { gameId?: bigint; turn?: number };
+          if (args.gameId !== undefined && args.turn === 0) {
+            this.log(`[EVENT] MovePlayed: gameId=${args.gameId}, turn=${args.turn} -> triggering immediate bot move check`);
+            this.trackedGames.add(args.gameId);
+            this.processBotMove(args.gameId).catch(e =>
+              this.warn(`Event triggered bot move error (game=${args.gameId}): ${getErrText(e)}`)
+            );
+          }
+        }
+      }
+    } catch (evErr: any) {
+      this.warn(`Event poll warning: ${getErrText(evErr)}`);
+    }
+  }
+
+  async verifyStartup(): Promise<void> {
+    const code = await this.withRpcRetry('startup.getCode', (ep) =>
+      ep.pub.getCode({ address: this.contractAddress })
+    );
+    if (!code || code === '0x') {
+      throw new Error(`FATAL: No contract deployed at ${this.contractAddress}`);
+    }
+
+    const onChainOperator = await this.withRpcRetry('startup.botOperator', (ep) =>
+      ep.pub.readContract({
+        address: this.contractAddress,
+        abi: ABI,
+        functionName: 'botOperator',
+      })
+    ) as string;
+
+    this.log(`Contract botOperator: ${onChainOperator}`);
+
+    if (this.operatorAddress.toLowerCase() !== onChainOperator.toLowerCase()) {
+      throw new Error(
+        `FATAL: Operator key address (${this.operatorAddress}) does NOT match contract botOperator (${onChainOperator}). Refusing to run.`
+      );
+    }
+
+    this.log('Authorization verified: local key address matches contract botOperator.');
+  }
+
+  async runScanLoop(maxIterations?: number): Promise<void> {
+    let iterations = 0;
+    while (!this.stopped) {
+      await this.sleepFn(this.scanIntervalMs);
+      if (this.stopped) break;
+      try {
+        await this.scanState();
+      } catch (loopErr: any) {
+        this.warn(`Scan loop caught unexpected error: ${getErrText(loopErr)}`);
+      }
+      iterations++;
+      if (maxIterations !== undefined && iterations >= maxIterations) {
+        break;
+      }
+    }
   }
 }
 
-// ---- Main service entry point ----------------------------------------------
+// ---- Main service entry point (CLI only) -----------------------------------
 async function main(): Promise<void> {
-  log(`Starting state-driven bot operator service [mode: ${DRY_RUN ? 'DRY-RUN (read-only, no txs)' : 'LIVE'}]`);
-  log(`Operator address from key: ${account.address}`);
-  log(`Contract address: ${CONTRACT_ADDR}`);
-  log(`RPC URL: ${RPC_URL.replace(/:\/\/.*@/, '://')}`);
-  log(`Difficulty: ${DIFFICULTY}`);
+  const DRY_RUN = process.argv.includes('--dry-run');
+  const env = loadDotEnv(join(__dirname, '../.env'));
 
-  // Startup verification
-  const code = await pub.getCode({ address: CONTRACT_ADDR as `0x${string}` });
-  if (!code || code === '0x') {
-    log(`FATAL: No contract deployed at ${CONTRACT_ADDR}`);
+  const rpcUrls = parseRpcUrls(
+    process.env.RPC_URLS ?? env.RPC_URLS,
+    process.env.XLAYER_RPC_URL ?? env.XLAYER_RPC_URL
+  );
+  const operatorKey = process.env.BOT_OPERATOR_KEY ?? env.BOT_OPERATOR_KEY;
+  let contractAddr = process.env.TAPEFOUR_ADDRESS ?? env.TAPEFOUR_ADDRESS;
+
+  if (!contractAddr && existsSync(join(__dirname, '../deployments.json'))) {
+    try {
+      const d = JSON.parse(readFileSync(join(__dirname, '../deployments.json'), 'utf8'));
+      if (d.tapeFour) contractAddr = d.tapeFour;
+    } catch {}
+  }
+
+  const difficulty = (process.env.BOT_DIFFICULTY ?? env.BOT_DIFFICULTY ?? 'medium') as Difficulty;
+
+  if (!operatorKey) {
+    console.error('[operator] ERROR: BOT_OPERATOR_KEY not set in .env');
+    process.exit(1);
+  }
+  if (!contractAddr) {
+    console.error('[operator] ERROR: TAPEFOUR_ADDRESS not set in .env');
     process.exit(1);
   }
 
-  const onChainOperator = await pub.readContract({
-    address: CONTRACT_ADDR as `0x${string}`,
-    abi: ABI,
-    functionName: 'botOperator',
-  }) as string;
+  const formattedKey = (operatorKey.startsWith('0x') ? operatorKey : `0x${operatorKey}`) as `0x${string}`;
+  const account = privateKeyToAccount(formattedKey);
 
-  log(`Contract botOperator: ${onChainOperator}`);
+  const endpoints: RpcEndpoint[] = rpcUrls.map((url) => {
+    const chain = {
+      id: 196,
+      name: 'X Layer',
+      nativeCurrency: { name: 'OKB', symbol: 'OKB', decimals: 18 },
+      rpcUrls: { default: { http: [url] } },
+    };
+    const transport = http(url, { timeout: RPC_REQUEST_TIMEOUT_MS, retryCount: 0 });
+    return {
+      url,
+      pub: createPublicClient({ chain: chain as any, transport }) as unknown as PublicRpcClient,
+      wal: createWalletClient({ account, chain: chain as any, transport }) as unknown as WalletRpcClient,
+    };
+  });
 
-  if (account.address.toLowerCase() !== onChainOperator.toLowerCase()) {
-    log(`FATAL: Operator key address (${account.address}) does NOT match contract botOperator (${onChainOperator}). Refusing to run.`);
-    process.exit(1);
-  }
+  const operator = new BotOperator({
+    contractAddress: contractAddr as `0x${string}`,
+    operatorAddress: account.address,
+    endpoints,
+    difficulty,
+    dryRun: DRY_RUN,
+  });
 
-  log(`Authorization verified: local key address matches contract botOperator.`);
+  // Guard against any uncaught errors crashing the long-running CLI process
+  process.on('unhandledRejection', (reason: any) => {
+    operator.warn(`Unhandled rejection caught (keeping process alive): ${getErrText(reason)}`);
+  });
+  process.on('uncaughtException', (err: any) => {
+    operator.warn(`Uncaught exception caught (keeping process alive): ${getErrText(err)}`);
+  });
 
-  // Initial state scan immediately
-  log('Performing initial game state scan...');
-  await scanState();
+  operator.log(`Starting state-driven bot operator service [mode: ${DRY_RUN ? 'DRY-RUN (read-only, no txs)' : 'LIVE'}]`);
+  operator.log(`Operator address from key: ${account.address}`);
+  operator.log(`Contract address: ${contractAddr}`);
+  operator.log(`RPC URLs (${rpcUrls.length}): ${rpcUrls.map(redactUrl).join(', ')}`);
+  operator.log(`Difficulty: ${difficulty}`);
 
-  // If in dry-run mode and not running as a persistent daemon, exit cleanly after scanning
+  // Startup verification (fatal only on explicit contract/auth mismatch; RPC retries happen inside verifyStartup)
+  await operator.verifyStartup();
+
+  operator.log('Performing initial game state scan...');
+  await operator.scanState();
+
   if (DRY_RUN && process.argv.includes('--once')) {
-    log('[DRY-RUN] Completed single-pass scan. Exiting.');
+    operator.log('[DRY-RUN] Completed single-pass scan. Exiting.');
     process.exit(0);
   }
 
   // Optional: Event watcher as speed-up
-  let lastEventBlock = await pub.getBlockNumber();
-  setInterval(async () => {
-    try {
-      const curBlock = await pub.getBlockNumber();
-      if (curBlock > lastEventBlock) {
-        const logs = await pub.getLogs({
-          address: CONTRACT_ADDR as `0x${string}`,
-          event: ABI[0] as any, // MovePlayed
-          fromBlock: lastEventBlock + 1n,
-          toBlock: curBlock,
-        });
-        lastEventBlock = curBlock;
-        for (const ev of logs) {
-          const args = ev.args as { gameId?: bigint; turn?: number };
-          if (args.gameId !== undefined && args.turn === 0) {
-            log(`[EVENT] MovePlayed: gameId=${args.gameId}, turn=${args.turn} -> triggering immediate bot move check`);
-            trackedGames.add(args.gameId);
-            processBotMove(args.gameId).catch(e => log(`Event triggered bot move error: ${e}`));
-          }
-        }
-      }
-    } catch {}
+  try {
+    operator.lastEventBlock = await operator.withRpcRetry('startup.getBlockNumber', (ep) => ep.pub.getBlockNumber());
+  } catch {}
+  setInterval(() => {
+    operator.pollEventsTick().catch(e => operator.warn(`Event timer error: ${getErrText(e)}`));
   }, 1500);
 
   // Periodic polling every 3 seconds
-  log(`State-driven polling active (interval: ${SCAN_INTERVAL_MS}ms)...`);
-  while (true) {
-    await new Promise(r => setTimeout(r, SCAN_INTERVAL_MS));
-    await scanState();
-  }
+  operator.log(`State-driven polling active (interval: ${SCAN_INTERVAL_MS}ms)...`);
+  await operator.runScanLoop();
 }
 
-// Run if called directly
 const isDirectCall = process.argv[1] && (
   process.argv[1].endsWith('operator.ts') || process.argv[1].endsWith('operator.js')
 );
 
 if (isDirectCall) {
   main().catch(err => {
-    log(`Fatal: ${err}`);
+    console.error(`[${new Date().toISOString()}] [operator] Fatal: ${getErrText(err)}`);
     process.exit(1);
   });
 }
