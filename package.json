@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "start": "node serve.js",
+    "operator": "tsx bot/operator.ts",
     "build:abi": "npx tsx scripts/generate_abi.ts",
-    "test": "node test/test_subblocks.ts && node test/test_ui_logic.ts && node test/test_bot.ts && node test/test_wallet_picker.ts && node test/test_abi_and_preflight.ts && node test/test_operator_board.ts && node test/test_operator_hardening.ts && node test/test_ranked_session.ts",
+    "test": "node test/test_subblocks.ts && node test/test_ui_logic.ts && node test/test_bot.ts && node test/test_wallet_picker.ts && node test/test_abi_and_preflight.ts && node test/test_operator_board.ts && node test/test_operator_hardening.ts && node test/test_ranked_session.ts && node test/test_ranked_recovery.ts",
     "test:subblocks": "node test/test_subblocks.ts",
     "test:random-games": "node test/test_random_games.ts",
     "test:bot": "node test/test_bot.ts",
@@ -14,11 +15,14 @@
     "test:abi": "node test/test_abi_and_preflight.ts",
     "test:operator": "node test/test_operator_hardening.ts",
     "test:ranked": "node test/test_ranked_session.ts",
+    "test:recovery": "node test/test_ranked_recovery.ts",
     "test:onchain": "node test/test_onchain_eval.ts"
   },
-  "devDependencies": {
-    "typescript": "^5.0.0",
+  "dependencies": {
     "tsx": "^4.23.15",
     "viem": "^2.58.4"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0"
   }
 }

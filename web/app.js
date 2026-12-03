@@ -20,6 +20,26 @@ import {
   decodeRevertReason,
 } from './abi.js';
 import { generatePrivateKey, privateKeyToAccount } from './signer.js';
+import {
+  saveSessionKey,
+  loadSessionKey,
+  removeSessionKey,
+  loadActiveGameId,
+  saveLastWalletAddress,
+  loadLastWalletAddress,
+  saveLastWalletChoice,
+  loadLastWalletChoice,
+  loadRememberedActiveGame,
+  clearRememberedActiveGame,
+  formatWeiToOkb,
+  parseOkbToWei,
+  decodeGameStruct,
+  getGameStatusLabel,
+  rpcCall as sharedRpcCall,
+  readContractView as sharedReadContractView,
+  waitForReceipt as sharedWaitForReceipt,
+  simulateAndEstimateTx,
+} from './ranked_utils.js';
 
 // ---- Ranked mode: EIP-6963 multi-injected wallet integration ----------------
 
@@ -30,115 +50,21 @@ const DEFAULT_SESSION_GAS_ALLOWANCE_WEI = CFG.defaultSessionGasAllowanceWei
   : 5_000_000_000_000_000n;
 const DEFAULT_SESSION_GAS_ALLOWANCE_ETH = CFG.defaultSessionGasAllowance || '0.005';
 
-// ---- Session key storage helpers -------------------------------------------
-function getStorageKey(chainId, contractAddr, walletAddr, gameId) {
-  const c = chainId || CFG.chainId || 196;
-  const addr = (contractAddr || CFG.contractAddress || '').toLowerCase();
-  const w = (walletAddr || '').toLowerCase();
-  return `tapefour_sk_${c}_${addr}_${w}_${gameId}`;
-}
-
-function getActiveGameKey(chainId, contractAddr, walletAddr) {
-  const c = chainId || CFG.chainId || 196;
-  const addr = (contractAddr || CFG.contractAddress || '').toLowerCase();
-  const w = (walletAddr || '').toLowerCase();
-  return `tapefour_active_game_${c}_${addr}_${w}`;
-}
-
-function saveSessionKey(chainId, contractAddr, walletAddr, gameId, privKey) {
-  try {
-    const key = getStorageKey(chainId, contractAddr, walletAddr, gameId);
-    localStorage.setItem(key, privKey);
-    const activeKey = getActiveGameKey(chainId, contractAddr, walletAddr);
-    localStorage.setItem(activeKey, gameId.toString());
-  } catch (e) {
-    console.warn('Failed to save session key to localStorage:', e);
-  }
-}
-
-function loadSessionKey(chainId, contractAddr, walletAddr, gameId) {
-  try {
-    const key = getStorageKey(chainId, contractAddr, walletAddr, gameId);
-    return localStorage.getItem(key);
-  } catch (e) {
-    return null;
-  }
-}
-
-function removeSessionKey(chainId, contractAddr, walletAddr, gameId) {
-  try {
-    const key = getStorageKey(chainId, contractAddr, walletAddr, gameId);
-    localStorage.removeItem(key);
-    const activeKey = getActiveGameKey(chainId, contractAddr, walletAddr);
-    const active = localStorage.getItem(activeKey);
-    if (active === gameId.toString()) {
-      localStorage.removeItem(activeKey);
-    }
-  } catch (e) {
-    console.warn('Failed to remove session key:', e);
-  }
-}
-
-function loadActiveGameId(chainId, contractAddr, walletAddr) {
-  try {
-    const activeKey = getActiveGameKey(chainId, contractAddr, walletAddr);
-    return localStorage.getItem(activeKey);
-  } catch (e) {
-    return null;
-  }
-}
-
 function getConfig() {
   return (typeof window !== 'undefined' && window.TAPEFOUR_CONFIG) ? window.TAPEFOUR_CONFIG : CFG;
 }
 
-function formatWeiToOkb(wei) {
-  const w = BigInt(wei);
-  const whole = w / 1_000_000_000_000_000_000n;
-  const frac = w % 1_000_000_000_000_000_000n;
-  if (frac === 0n) return whole.toString();
-  const fracStr = frac.toString().padStart(18, '0').replace(/0+$/, '');
-  return `${whole}.${fracStr}`;
-}
-
-function parseOkbToWei(okbStr) {
-  const str = String(okbStr ?? '').trim();
-  if (!str) return 0n;
-  const [wholePart, fracPart = ''] = str.split('.');
-  const whole = BigInt(wholePart || '0') * 1_000_000_000_000_000_000n;
-  const paddedFrac = (fracPart + '000000000000000000').slice(0, 18);
-  return whole + BigInt(paddedFrac);
-}
-
 // ---- RPC helpers (no external library) ------------------------------------
 async function rpcCall(method, params = []) {
-  const rpc = getConfig().rpcUrl ?? 'https://rpc.xlayer.tech';
-  const res = await fetch(rpc, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  const json = await res.json();
-  if (json.error) {
-    const err = new Error(`RPC ${method}: ${json.error.message || JSON.stringify(json.error)}`);
-    err.data = json.error.data;
-    err.rpcError = json.error;
-    throw err;
-  }
-  return json.result;
+  return sharedRpcCall(getConfig().rpcUrl ?? 'https://rpc.xlayer.tech', method, params);
 }
 
 async function readContractView(addr, data) {
-  return rpcCall('eth_call', [{ to: addr, data }, 'latest']);
+  return sharedReadContractView(getConfig().rpcUrl ?? 'https://rpc.xlayer.tech', addr, data);
 }
 
 async function waitForReceipt(txHash) {
-  for (let i = 0; i < 60; i++) {
-    await new Promise(r => setTimeout(r, 2000));
-    const rc = await rpcCall('eth_getTransactionReceipt', [txHash]);
-    if (rc) return rc;
-  }
-  throw new Error('Transaction not mined after 2 minutes');
+  return sharedWaitForReceipt(getConfig().rpcUrl ?? 'https://rpc.xlayer.tech', txHash);
 }
 
 // ---- Main App --------------------------------------------------------------
@@ -186,12 +112,35 @@ class ConnectFourApp {
     this.currentPollingGameId = null;
     this.botPollerToken = 0;
     this.wakePoller = null;
+    this.requestedGameId = this.parseRequestedGameId();
+    this.isReadOnlyView = false;
 
     this.initDOM();
     this.initWorker();
     this.bindEvents();
     this.checkRankedConfig();
-    this.handleHashChange(true);
+    if (this.requestedGameId !== null) {
+      this.gameMode = 'ranked';
+      this.setSelectModeValue('ranked');
+      if (this.diffGroup) this.diffGroup.style.display = 'none';
+      this.enterRankedMode();
+    } else {
+      this.handleHashChange(true);
+    }
+    this.updateReconnectBanner();
+  }
+
+  parseRequestedGameId() {
+    try {
+      const search = (typeof window !== 'undefined' && window.location) ? window.location.search : '';
+      if (!search) return null;
+      const params = new URLSearchParams(search);
+      const val = params.get('game');
+      if (val && /^\d+$/.test(val.trim())) {
+        return BigInt(val.trim());
+      }
+    } catch (e) {}
+    return null;
   }
 
   checkRankedConfig() {
@@ -268,9 +217,15 @@ class ConnectFourApp {
     this.circuitVerdictBadge = document.getElementById('circuitVerdictBadge');
     this.verifySourceDisplay = document.getElementById('verifySourceDisplay');
 
-    // Board lock overlay
+    // Board lock overlay & reconnect banner
     this.boardLockOverlay = document.getElementById('boardLockOverlay');
+    this.boardLockTitle   = document.getElementById('boardLockTitle');
+    this.boardLockDesc    = document.getElementById('boardLockDesc');
     this.btnLockStartRanked = document.getElementById('btnLockStartRanked');
+    this.btnStartRankedTrigger = document.getElementById('btnStartRankedTrigger');
+    this.reconnectBanner  = document.getElementById('reconnectBanner');
+    this.reconnectBannerMsg = document.getElementById('reconnectBannerMsg');
+    this.btnReconnectWallet = document.getElementById('btnReconnectWallet');
 
     // Modals
     this.btnInspectMove    = document.getElementById('btnInspectMove');
@@ -339,7 +294,7 @@ class ConnectFourApp {
 
   initWorker() {
     try {
-      this.worker = new Worker('bot_worker.js', { type: 'module' });
+      this.worker = new Worker('/bot_worker.js', { type: 'module' });
       this.worker.onmessage = (e) => {
         const { bestCol } = e.data;
         this.isBotThinking = false;
@@ -357,22 +312,20 @@ class ConnectFourApp {
 
     this.selectMode.addEventListener('change', (e) => {
       this.gameMode = e.target.value;
+      this.setSelectModeValue(this.gameMode);
       this.diffGroup.style.display = (this.gameMode === 'two-human' || this.gameMode === 'ranked') ? 'none' : 'flex';
       if (this.gameMode === 'ranked') {
-        if (window.location.hash.toLowerCase() !== '#ranked') {
-          window.location.hash = 'ranked';
-        }
+        this.syncUrlForMode('ranked');
         this.enterRankedMode();
       } else {
-        if (window.location.hash.toLowerCase() === '#ranked') {
-          history.replaceState(null, '', window.location.pathname + window.location.search);
-        }
+        this.syncUrlForMode(this.gameMode);
         this.exitRankedMode();
         this.startNewGame();
       }
     });
 
     window.addEventListener('hashchange', () => this.handleHashChange());
+    window.addEventListener('popstate', () => this.handleHashChange());
 
     this.selectDifficulty.addEventListener('change', (e) => {
       this.difficulty = e.target.value;
@@ -532,7 +485,7 @@ class ConnectFourApp {
     }
     if (this.btnConfirmLeave) {
       this.btnConfirmLeave.addEventListener('click', () => {
-        window.location.href = 'index.html';
+        window.location.href = '/';
       });
     }
 
@@ -549,6 +502,10 @@ class ConnectFourApp {
 
     if (this.btnRefreshGame) {
       this.btnRefreshGame.addEventListener('click', () => this.handleManualRefresh());
+    }
+
+    if (this.btnReconnectWallet) {
+      this.btnReconnectWallet.addEventListener('click', () => this.handleReconnectRememberedWallet());
     }
 
     if (typeof document !== 'undefined' && document.addEventListener) {
@@ -629,19 +586,61 @@ class ConnectFourApp {
 
   // ---- Ranked mode --------------------------------------------------------
 
-  handleHashChange(isInitial = false) {
+  setSelectModeValue(val) {
+    if (!this.selectMode) return;
+    this.selectMode.value = val;
+    if (typeof Event === 'function' && typeof this.selectMode.dispatchEvent === 'function') {
+      this.selectMode.dispatchEvent(new Event('tapefour:modesync'));
+    }
+  }
+
+  isRankedRoute() {
+    if (typeof window === 'undefined' || !window.location) return false;
     const hash = (window.location.hash || '').toLowerCase();
-    if (hash === '#ranked') {
+    const pathname = (window.location.pathname || '').replace(/\/+$/, '').toLowerCase();
+    return hash === '#ranked' || pathname.endsWith('/ranked');
+  }
+
+  syncUrlForMode(mode) {
+    if (typeof window === 'undefined' || !window.location) return;
+    const search = window.location.search || '';
+    const pathname = window.location.pathname || '/game';
+    const normalizedPath = pathname.replace(/\/+$/, '').toLowerCase();
+    const canReplaceState = typeof history !== 'undefined' && typeof history.replaceState === 'function';
+
+    if (mode === 'ranked') {
+      if (normalizedPath.endsWith('/ranked')) return;
+      if ((window.location.hash || '').toLowerCase() !== '#ranked') {
+        if (canReplaceState) {
+          history.replaceState(null, '', pathname + search + '#ranked');
+        } else {
+          window.location.hash = 'ranked';
+        }
+      }
+    } else {
+      const targetPath = normalizedPath.endsWith('/ranked') ? '/game' : pathname;
+      if (normalizedPath.endsWith('/ranked') || (window.location.hash || '').toLowerCase() === '#ranked') {
+        if (canReplaceState) {
+          history.replaceState(null, '', targetPath + search);
+        } else if (window.location.hash) {
+          window.location.hash = '';
+        }
+      }
+    }
+  }
+
+  handleHashChange(isInitial = false) {
+    if (this.isRankedRoute()) {
       if (this.gameMode !== 'ranked' || isInitial) {
         this.gameMode = 'ranked';
-        if (this.selectMode) this.selectMode.value = 'ranked';
+        this.setSelectModeValue('ranked');
         if (this.diffGroup) this.diffGroup.style.display = 'none';
         this.enterRankedMode();
       }
     } else {
       if (this.gameMode === 'ranked' || isInitial) {
         this.gameMode = 'human-vs-bot';
-        if (this.selectMode) this.selectMode.value = 'human-vs-bot';
+        this.setSelectModeValue('human-vs-bot');
         if (this.diffGroup) this.diffGroup.style.display = 'flex';
         this.exitRankedMode();
         this.startNewGame();
@@ -663,6 +662,93 @@ class ConnectFourApp {
     if (winsLabel) winsLabel.textContent = label;
   }
 
+  getRememberedActiveState() {
+    const cfg = getConfig();
+    return loadRememberedActiveGame(cfg.chainId, cfg.contractAddress);
+  }
+
+  getRememberedWalletDisplayName(remembered) {
+    if (!remembered) return 'Wallet';
+    const wallets = this.wallet.getDiscoveredWallets();
+    const match = wallets.find(w =>
+      (remembered.walletRdns && w.info.rdns === remembered.walletRdns) ||
+      (remembered.walletName && w.info.name === remembered.walletName)
+    );
+    if (match?.info?.name) return match.info.name;
+    if (remembered.walletName) return remembered.walletName;
+    if (remembered.walletRdns) return remembered.walletRdns;
+    return 'Wallet';
+  }
+
+  updateReconnectBanner() {
+    const remembered = this.getRememberedActiveState();
+    const shouldShowBanner = Boolean(
+      remembered &&
+      !this.walletAddress &&
+      !this.isRankedGame &&
+      this.requestedGameId === null
+    );
+
+    if (shouldShowBanner) {
+      const walletName = this.getRememberedWalletDisplayName(remembered);
+      if (this.reconnectBanner) this.reconnectBanner.style.display = 'flex';
+      if (this.reconnectBannerMsg) {
+        this.reconnectBannerMsg.textContent = `You have an active ranked game (#${remembered.gameId}). Reconnect your wallet to resume.`;
+      }
+      if (this.btnReconnectWallet) {
+        this.btnReconnectWallet.textContent = `Reconnect ${walletName}`;
+      }
+      if (this.btnStartRankedTrigger) this.btnStartRankedTrigger.style.display = 'none';
+      if (this.btnLockStartRanked) this.btnLockStartRanked.style.display = 'none';
+      if (this.boardLockTitle) this.boardLockTitle.textContent = `Active Game (#${remembered.gameId})`;
+      if (this.boardLockDesc) {
+        this.boardLockDesc.textContent = `You have an active ranked game (#${remembered.gameId}). Reconnect your wallet to resume.`;
+      }
+    } else {
+      if (this.reconnectBanner) this.reconnectBanner.style.display = 'none';
+      const hideFreshPay = Boolean(remembered && !this.isRankedGame && this.isScanningActiveGames);
+      if (this.btnStartRankedTrigger) {
+        this.btnStartRankedTrigger.style.display = hideFreshPay ? 'none' : '';
+      }
+      if (this.btnLockStartRanked) {
+        this.btnLockStartRanked.style.display = hideFreshPay ? 'none' : '';
+      }
+      if (this.boardLockTitle) this.boardLockTitle.textContent = 'Ranked Game Required';
+      if (this.boardLockDesc) this.boardLockDesc.textContent = 'Start or resume a ranked game on X Layer to play.';
+    }
+    return shouldShowBanner;
+  }
+
+  async handleReconnectRememberedWallet() {
+    const remembered = this.getRememberedActiveState();
+    if (!remembered) {
+      this.openWalletModal();
+      return;
+    }
+
+    const wallets = this.wallet.getDiscoveredWallets();
+    const match = wallets.find(w =>
+      (remembered.walletRdns && w.info.rdns === remembered.walletRdns) ||
+      (remembered.walletName && w.info.name === remembered.walletName) ||
+      w.isLastUsed
+    );
+
+    if (!match) {
+      this.openWalletModal();
+      return;
+    }
+
+    if (this.gameMode !== 'ranked') {
+      this.gameMode = 'ranked';
+      this.setSelectModeValue('ranked');
+      if (this.diffGroup) this.diffGroup.style.display = 'none';
+      this.syncUrlForMode('ranked');
+      this.enterRankedMode();
+    }
+
+    await this.handleSelectWallet(match);
+  }
+
   enterRankedMode() {
     this.modeTag.textContent = 'Ranked Mode';
     this.rankedPanel.style.display = 'flex';
@@ -672,6 +758,13 @@ class ConnectFourApp {
     this.checkNetwork();
     this.checkOperatorHealth();
 
+    if (this.requestedGameId !== null && !this.isRankedGame) {
+      if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'none';
+      this.updatePickersAvailability();
+      this.loadGameById(this.requestedGameId);
+      return;
+    }
+
     // Lock board if there is no active ranked game in progress
     if (!this.isRankedGame || this.rankedGameId === null) {
       if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'flex';
@@ -680,8 +773,13 @@ class ConnectFourApp {
       if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'none';
     }
 
+    this.updateReconnectBanner();
+
     if (!this.walletAddress) {
-      this.rankedStatusMsg.textContent = 'Connect wallet to start';
+      const remembered = this.getRememberedActiveState();
+      this.rankedStatusMsg.textContent = remembered
+        ? `You have an active ranked game (#${remembered.gameId}). Reconnect your wallet to resume.`
+        : 'Connect wallet to start';
     } else {
       this.checkAndResumeActiveGame();
     }
@@ -698,12 +796,14 @@ class ConnectFourApp {
     if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
     if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
     this.isRankedGame = false;
+    this.isReadOnlyView = false;
     this.rankedGameId = null;
     this.currentGameFeeWei = null;
     this.rankedEndedOnChain = false;
     this.isPollingBotMove = false;
     this.botPollerToken = (this.botPollerToken || 0) + 1;
     if (this.wakePoller) this.wakePoller();
+    this.updateReconnectBanner();
     this.updatePickersAvailability();
   }
 
@@ -1131,6 +1231,11 @@ class ConnectFourApp {
       const result = await this.wallet.connect(walletDetail);
       this.walletAddress = result.address;
 
+      const cfg = getConfig();
+      saveLastWalletAddress(cfg.chainId, cfg.contractAddress, this.walletAddress);
+      saveLastWalletChoice(cfg.chainId, cfg.contractAddress, walletDetail.info?.rdns || '', walletDetail.info?.name || '');
+      this.updateReconnectBanner();
+
       // Update UI
       this.btnConnectWallet.textContent = `${this.walletAddress.slice(0, 6)}…${this.walletAddress.slice(-4)}`;
       if (this.linkViewExplorer) {
@@ -1164,7 +1269,9 @@ class ConnectFourApp {
       console.warn('Post-connect checkOperatorHealth error:', e);
     }
     try {
-      if (this.gameMode === 'ranked') {
+      if (this.requestedGameId !== null) {
+        await this.loadGameById(this.requestedGameId);
+      } else if (this.gameMode === 'ranked' || this.getRememberedActiveState()) {
         await this.checkAndResumeActiveGame();
       }
     } catch (e) {
@@ -1197,6 +1304,7 @@ class ConnectFourApp {
     await this.wallet.disconnect();
 
     this.walletAddress = null;
+    this.isRankedGame = false;
     this.btnConnectWallet.textContent = 'Connect Wallet';
     this.rankedStatusMsg.textContent = 'Wallet disconnected — connect wallet to start';
 
@@ -1205,6 +1313,12 @@ class ConnectFourApp {
       this.operatorBadge.className = 'operator-badge';
       this.operatorBadge.style.display = 'none';
     }
+    if (this.requestedGameId !== null) {
+      await this.loadGameById(this.requestedGameId);
+    } else {
+      this.updateReconnectBanner();
+      this.updatePickersAvailability();
+    }
   }
 
   async sendRankedTx(to, data, value = '0x0', gasLimit = null) {
@@ -1212,50 +1326,17 @@ class ConnectFourApp {
   }
 
   async simulateAndSendTx(txParams, defaultGasFloor = 300000) {
-    const from = this.walletAddress;
-    const to = txParams.to;
-    const data = txParams.data;
-    const value = txParams.value || '0x0';
+    const gasLimit = await simulateAndEstimateTx({
+      rpcUrl: getConfig().rpcUrl ?? 'https://rpc.xlayer.tech',
+      from: this.walletAddress,
+      to: txParams.to,
+      data: txParams.data,
+      value: txParams.value || '0x0',
+      defaultGasFloor,
+    });
 
-    // 1. Preflight simulation: run eth_call from the user's address
-    try {
-      const callResult = await rpcCall('eth_call', [{ from, to, data, value }, 'latest']);
-      if (typeof callResult === 'string' && (callResult.startsWith('0x08c379a0') || callResult.startsWith('0x4e487b71'))) {
-        const reason = decodeRevertReason(callResult);
-        const err = new Error(`Transaction reverted in simulation: ${reason}`);
-        err.isSimulationRevert = true;
-        err.revertReason = reason;
-        throw err;
-      }
-    } catch (callErr) {
-      if (callErr.isSimulationRevert) throw callErr;
-      const reason = decodeRevertReason(callErr);
-      const err = new Error(`Transaction simulation reverted: ${reason}`);
-      err.isSimulationRevert = true;
-      err.revertReason = reason;
-      throw err;
-    }
-
-    // 2. Preflight gas estimation: run eth_estimateGas from the user's address
-    let estimatedGas;
-    try {
-      const estHex = await rpcCall('eth_estimateGas', [{ from, to, data, value }]);
-      estimatedGas = BigInt(estHex);
-    } catch (estErr) {
-      const reason = decodeRevertReason(estErr);
-      const err = new Error(`Gas estimation failed (transaction would revert): ${reason}`);
-      err.isSimulationRevert = true;
-      err.revertReason = reason;
-      throw err;
-    }
-
-    // 3. Safety margin (+25%) above estimate, respecting floor
-    const marginGas = (estimatedGas * 125n) / 100n;
-    const floorGas = BigInt(defaultGasFloor);
-    const gasLimit = marginGas > floorGas ? marginGas : floorGas;
-
-    // 4. Prompt the wallet only when simulation and estimate succeed
-    return this.sendRankedTx(to, data, value, gasLimit);
+    // Prompt the wallet only when simulation and estimate succeed
+    return this.sendRankedTx(txParams.to, txParams.data, txParams.value || '0x0', gasLimit);
   }
 
   async loadRankedFee() {
@@ -1697,17 +1778,58 @@ class ConnectFourApp {
     }
   }
 
+  async inspectRememberedGameStatus(gameId) {
+    const cfg = getConfig();
+    if (!cfg.contractAddress || gameId === null || gameId === undefined) return;
+    try {
+      const res = await readContractView(cfg.contractAddress, encodeGames(BigInt(gameId)));
+      const decoded = decodeGameStruct(res);
+      if (!decoded || decoded.human === '0x0000000000000000000000000000000000000000') {
+        clearRememberedActiveGame(cfg.chainId, cfg.contractAddress, gameId);
+        this.rankedStatusMsg.textContent = `Remembered game #${gameId} could not be found on-chain.`;
+        return;
+      }
+
+      if (decoded.status === 0 && this.walletAddress && decoded.human !== this.walletAddress.toLowerCase()) {
+        const shortOwner = `${decoded.human.slice(0, 6)}…${decoded.human.slice(-4)}`;
+        this.rankedStatusMsg.textContent = `Remembered game #${gameId} is active under a different address (${shortOwner}).`;
+      } else if (decoded.status === 5) {
+        clearRememberedActiveGame(cfg.chainId, cfg.contractAddress, gameId);
+        this.rankedStatusMsg.textContent = `Remembered game #${gameId} was voided and refunded.`;
+      } else if (decoded.status === 3) {
+        clearRememberedActiveGame(cfg.chainId, cfg.contractAddress, gameId);
+        this.rankedStatusMsg.textContent = `Remembered game #${gameId} ended in a draw (entry fee refunded).`;
+      } else if (decoded.status !== 0) {
+        clearRememberedActiveGame(cfg.chainId, cfg.contractAddress, gameId);
+        const label = decoded.status === 1 ? 'you won' : (decoded.status === 4 ? 'ended by forfeit' : 'bot won');
+        this.rankedStatusMsg.textContent = `Remembered game #${gameId} has already ended (${label}).`;
+      }
+    } catch (err) {
+      console.warn(`Failed inspecting remembered game #${gameId}:`, err);
+    }
+  }
+
   async checkAndResumeActiveGame() {
-    if (!this.walletAddress || !CFG.contractAddress || this.isScanningActiveGames) return;
+    const cfg = getConfig();
+    if (!this.walletAddress || !cfg.contractAddress || this.isScanningActiveGames) return;
     this.isScanningActiveGames = true;
+    this.updateReconnectBanner();
+
+    let fallbackRememberedId = null;
 
     try {
-      const expectedChainId = CFG.chainId || 196;
-      // Fast path: check localStorage
-      const savedGameId = loadActiveGameId(expectedChainId, CFG.contractAddress, this.walletAddress);
+      const expectedChainId = cfg.chainId || 196;
+      const rememberedAny = loadRememberedActiveGame(expectedChainId, cfg.contractAddress);
+      if (rememberedAny?.gameId) {
+        fallbackRememberedId = BigInt(rememberedAny.gameId);
+      }
+
+      // Fast path: check localStorage for connected wallet's active game
+      const savedGameId = loadActiveGameId(expectedChainId, cfg.contractAddress, this.walletAddress);
       if (savedGameId) {
+        fallbackRememberedId = BigInt(savedGameId);
         try {
-          const gameData = await readContractView(CFG.contractAddress, encodeGames(BigInt(savedGameId)));
+          const gameData = await readContractView(cfg.contractAddress, encodeGames(BigInt(savedGameId)));
           if (gameData && gameData !== '0x' && gameData.length >= 66) {
             const hex = gameData.slice(2);
             const status = parseInt(hex.slice(256, 320), 16);
@@ -1715,10 +1837,9 @@ class ConnectFourApp {
             if (status === 0 && human.toLowerCase() === this.walletAddress.toLowerCase()) {
               console.log(`Resuming saved active game #${savedGameId}`);
               await this.resumeGame(BigInt(savedGameId), hex);
-              this.isScanningActiveGames = false;
               return;
             } else {
-              removeSessionKey(expectedChainId, CFG.contractAddress, this.walletAddress, BigInt(savedGameId));
+              removeSessionKey(expectedChainId, cfg.contractAddress, this.walletAddress, BigInt(savedGameId));
             }
           }
         } catch (err) {
@@ -1727,33 +1848,27 @@ class ConnectFourApp {
       }
 
       // Fallback: scan most recent games (last 200) from contract
-      const countHex = await readContractView(CFG.contractAddress, SELECTORS.gameCount);
-      if (!countHex || countHex === '0x') {
-        this.isScanningActiveGames = false;
-        return;
-      }
-      const totalGames = BigInt(countHex);
-      if (totalGames === 0n) {
-        this.isScanningActiveGames = false;
-        return;
-      }
-
-      const scanLimit = 200n;
-      const startId = totalGames > scanLimit ? totalGames - scanLimit : 0n;
+      const countHex = await readContractView(cfg.contractAddress, SELECTORS.gameCount);
+      const totalGames = (!countHex || countHex === '0x') ? 0n : BigInt(countHex);
       const activeFound = [];
 
-      for (let id = totalGames - 1n; id >= startId; id--) {
-        try {
-          const gHex = await readContractView(CFG.contractAddress, encodeGames(id));
-          if (!gHex || gHex === '0x') continue;
-          const hex = gHex.slice(2);
-          const human = '0x' + hex.slice(24, 64);
-          const status = parseInt(hex.slice(256, 320), 16);
-          if (status === 0 && human.toLowerCase() === this.walletAddress.toLowerCase()) {
-            activeFound.push({ id, hex });
+      if (totalGames > 0n) {
+        const scanLimit = 200n;
+        const startId = totalGames > scanLimit ? totalGames - scanLimit : 0n;
+
+        for (let id = totalGames - 1n; id >= startId; id--) {
+          try {
+            const gHex = await readContractView(cfg.contractAddress, encodeGames(id));
+            if (!gHex || gHex === '0x') continue;
+            const hex = gHex.slice(2);
+            const human = '0x' + hex.slice(24, 64);
+            const status = parseInt(hex.slice(256, 320), 16);
+            if (status === 0 && human.toLowerCase() === this.walletAddress.toLowerCase()) {
+              activeFound.push({ id, hex });
+            }
+          } catch (e) {
+            // ignore single game read failure
           }
-        } catch (e) {
-          // ignore single game read failure
         }
       }
 
@@ -1763,6 +1878,10 @@ class ConnectFourApp {
       } else if (activeFound.length > 1) {
         this.showResumePicker(activeFound);
       } else {
+        // Nothing active found for this wallet: check if there is a remembered game ID to explain
+        if (fallbackRememberedId !== null) {
+          await this.inspectRememberedGameStatus(fallbackRememberedId);
+        }
         if (this.gameMode === 'ranked' && !this.isRankedGame) {
           if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'flex';
           this.updatePickersAvailability();
@@ -1772,6 +1891,124 @@ class ConnectFourApp {
       console.warn('checkAndResumeActiveGame error:', err);
     } finally {
       this.isScanningActiveGames = false;
+      this.updateReconnectBanner();
+    }
+  }
+
+  async loadGameById(gameId) {
+    const cfg = getConfig();
+    if (!cfg.contractAddress) return;
+    try {
+      const res = await readContractView(cfg.contractAddress, encodeGames(BigInt(gameId)));
+      const decoded = decodeGameStruct(res);
+      if (!decoded || decoded.human === '0x0000000000000000000000000000000000000000') {
+        this.isReadOnlyView = true;
+        this.isRankedGame = false;
+        this.rankedGameId = BigInt(gameId);
+        if (this.rankedStatusMsg) this.rankedStatusMsg.textContent = `Game #${gameId} was not found on-chain.`;
+        if (this.statusMessage) this.statusMessage.textContent = `Game #${gameId} Not Found`;
+        this.updatePickersAvailability();
+        return;
+      }
+
+      const hex = res.startsWith('0x') ? res.slice(2) : res;
+      const isOwner = Boolean(this.walletAddress && decoded.human === this.walletAddress.toLowerCase());
+
+      if (isOwner && decoded.status === 0) {
+        this.isReadOnlyView = false;
+        await this.resumeGame(BigInt(gameId), hex);
+        return;
+      }
+
+      // Render board (either non-owner read-only view, or finished game)
+      this.rankedGameId = BigInt(gameId);
+      this.isReadOnlyView = !isOwner;
+      this.isRankedGame = isOwner;
+      this.boardA = decoded.boardA;
+      this.boardB = decoded.boardB;
+      this.turn = decoded.turn;
+      this.currentGameFeeWei = decoded.escrowedFee > 0n ? decoded.escrowedFee : this.currentGameFeeWei;
+
+      let moves = 0;
+      for (let i = 0; i < 42; i++) {
+        const cell = this.cellElements[i];
+        cell.innerHTML = '';
+        cell.classList.remove('winning-cell');
+        const row = Math.floor(i / 7);
+        if ((decoded.boardA >> BigInt(i)) & 1n) {
+          this.renderStone(i, row, 0);
+          moves++;
+        } else if ((decoded.boardB >> BigInt(i)) & 1n) {
+          this.renderStone(i, row, 1);
+          moves++;
+        }
+      }
+      this.moveCount = moves;
+      if (this.statMovesCount) this.statMovesCount.textContent = moves.toString();
+
+      if (this.boardLockOverlay) this.boardLockOverlay.style.display = 'none';
+      if (this.rankedGameInfo) this.rankedGameInfo.style.display = 'flex';
+      const gIdEl = document.getElementById('rankedGameId');
+      if (gIdEl) gIdEl.textContent = gameId.toString();
+      if (this.statGameId) this.statGameId.textContent = gameId.toString();
+
+      const lastMove = await this.deriveLastMoveOnResume(BigInt(gameId), decoded.boardA, decoded.boardB, decoded.turn);
+      if (lastMove) {
+        this.updateVerificationCard(lastMove.col, lastMove.player, 'on-chain');
+      } else {
+        this.updateVerificationCard(null, null, 'on-chain');
+      }
+
+      if (isOwner && decoded.status !== 0) {
+        // Finished game owned by connected wallet
+        const priv = loadSessionKey(cfg.chainId, cfg.contractAddress, this.walletAddress, BigInt(gameId));
+        if (priv) {
+          this.sessionPrivateKey = priv;
+          this.sessionAccount = privateKeyToAccount(priv);
+          this.sessionKeyAddr = this.sessionAccount.address;
+        }
+        await this.finalizeRankedGameOver(decoded.status, { fromChain: true, feeWei: decoded.escrowedFee });
+        return;
+      }
+
+      // Pure read-only mode (unconnected or viewer)
+      this.isGameOver = (decoded.status !== 0);
+      if (decoded.status === 1) this.highlightWinningLine(0);
+      else if (decoded.status === 2) this.highlightWinningLine(1);
+
+      if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
+      if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
+
+      const shortOwner = `${decoded.human.slice(0, 6)}…${decoded.human.slice(-4)}`;
+      if (decoded.status === 0) {
+        const turnDesc = decoded.turn === 0 ? "Human's turn" : "Bot's turn";
+        if (this.statusMessage) this.statusMessage.textContent = `Viewing Game #${gameId} (Read-only · ${turnDesc})`;
+        if (this.rankedStatusMsg) {
+          this.rankedStatusMsg.textContent = this.walletAddress
+            ? `Viewing Game #${gameId} in read-only mode (owned by ${shortOwner}).`
+            : `Viewing Game #${gameId} in read-only mode (owned by ${shortOwner}). Connect that wallet to play.`;
+        }
+      } else {
+        const stLabel = getGameStatusLabel(decoded.status);
+        if (this.statusMessage) this.statusMessage.textContent = `Game #${gameId} — ${stLabel}`;
+        if (this.rankedStatusMsg) {
+          this.rankedStatusMsg.textContent = `Viewing Game #${gameId} (read-only · ${stLabel}).`;
+        }
+      }
+
+      this.updatePickersAvailability();
+      if (this.turnDot) {
+        this.turnDot.className = 'player-dot';
+        if (decoded.status !== 0) {
+          this.turnDot.style.opacity = '0.3';
+        } else {
+          this.turnDot.style.opacity = '1';
+          this.turnDot.classList.add(decoded.turn === 0 ? 'dot-a' : 'dot-b');
+        }
+      }
+      this.updateReconnectBanner();
+    } catch (err) {
+      console.error('loadGameById error:', err);
     }
   }
 
@@ -1933,13 +2170,24 @@ class ConnectFourApp {
 
       this.rankedGameId = BigInt(gameId);
       this.isRankedGame = true;
+      this.isReadOnlyView = false;
       this.gameMode = 'ranked';
       this.isGameOver = false;
       this.rankedEndedOnChain = false;
       if (escrowedFee > 0n) this.currentGameFeeWei = escrowedFee;
       if (this.btnSweepGas) this.btnSweepGas.style.display = 'none';
       if (this.selectMode) this.selectMode.value = 'ranked';
-      this.enterRankedMode();
+      if (this.walletAddress) {
+        saveSessionKey(CFG.chainId, CFG.contractAddress, this.walletAddress, BigInt(gameId), loadSessionKey(CFG.chainId, CFG.contractAddress, this.walletAddress, gameId) || '');
+      }
+      this.updateReconnectBanner();
+      this.modeTag.textContent = 'Ranked Mode';
+      if (this.rankedPanel) this.rankedPanel.style.display = 'flex';
+      if (this.rankedStatPill) this.rankedStatPill.style.display = 'inline-flex';
+      if (this.btnConnectWallet) this.btnConnectWallet.style.display = 'inline-block';
+      this.updateWeekDisplay();
+      this.checkNetwork();
+      this.checkOperatorHealth();
 
       // Decode boards
       const boardA = board & ((1n << 42n) - 1n);
@@ -2074,7 +2322,7 @@ class ConnectFourApp {
   }
 
   updatePickersAvailability() {
-    const isLockedRanked = (this.gameMode === 'ranked' && (!this.isRankedGame || this.rankedGameId === null));
+    const isLockedRanked = (this.gameMode === 'ranked' && !this.isReadOnlyView && (!this.isRankedGame || this.rankedGameId === null));
     if (this.boardLockOverlay) {
       this.boardLockOverlay.style.display = isLockedRanked ? 'flex' : 'none';
     }
@@ -2085,7 +2333,7 @@ class ConnectFourApp {
       const isFull  = ((occ >> BigInt(topCell)) & 1n) !== 0n;
       const btn     = this.columnPickers.querySelector(`[data-col="${c}"]`);
       if (btn) {
-        btn.disabled = isLockedRanked || isFull || this.isGameOver || this.isBotThinking;
+        btn.disabled = this.isReadOnlyView || isLockedRanked || isFull || this.isGameOver || this.isBotThinking;
         // In ranked mode, disable during bot turn (waiting for operator)
         if (this.isRankedGame && this.turn === 1) btn.disabled = true;
       }
@@ -2117,6 +2365,7 @@ class ConnectFourApp {
   }
 
   handleColumnClick(col) {
+    if (this.isReadOnlyView) return;
     if (this.gameMode === 'ranked' && (!this.isRankedGame || this.rankedGameId === null)) return;
     if (this.isGameOver || this.isBotThinking) return;
     if ((this.gameMode === 'human-vs-bot' || this.isRankedGame) && this.turn === 1) return;
@@ -2125,6 +2374,7 @@ class ConnectFourApp {
   }
 
   async executeMove(col) {
+    if (this.isReadOnlyView) return;
     if (this.isGameOver) return;
     if (this.gameMode === 'ranked' && (!this.isRankedGame || this.rankedGameId === null)) return;
 

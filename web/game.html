@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <meta name="theme-color" content="#04141a">
   <title>TapeFour — Connect Four on TapeOut Circuits</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <!-- Background Orbs -->
@@ -15,7 +15,7 @@
     <!-- Top Bar -->
     <header class="top-bar glass">
       <div class="top-bar-left">
-        <a href="index.html" class="back-link" title="TapeFour Home">← Home</a>
+        <a href="/" class="back-link" title="TapeFour Home">← Home</a>
         <h1 class="logo">Tape<span class="logo-accent">Four</span></h1>
       </div>
       <div class="top-bar-right">
@@ -127,6 +127,12 @@
 
       <!-- Center Stage: Play -->
       <main class="stage-play card glass">
+        <!-- Active Ranked Game Reconnect Banner -->
+        <div class="reconnect-banner" id="reconnectBanner" style="display:none">
+          <span class="reconnect-msg" id="reconnectBannerMsg">You have an active ranked game (#—). Reconnect your wallet to resume.</span>
+          <button id="btnReconnectWallet" class="pill pri" type="button">Reconnect Wallet</button>
+        </div>
+
         <!-- Turn Indicator Header -->
         <div class="stage-header" id="turnBar">
           <div class="turn-indicator">
@@ -158,8 +164,8 @@
           <div class="board-lock-overlay" id="boardLockOverlay" style="display:none">
             <div class="board-lock-card glass">
               <div class="lock-icon">🔒</div>
-              <div class="lock-title">Ranked Game Required</div>
-              <p class="lock-desc">Start or resume a ranked game on X Layer to play.</p>
+              <div class="lock-title" id="boardLockTitle">Ranked Game Required</div>
+              <p class="lock-desc" id="boardLockDesc">Start or resume a ranked game on X Layer to play.</p>
               <button id="btnLockStartRanked" class="pill pri">Pay & Start</button>
             </div>
           </div>
@@ -171,6 +177,7 @@
             <span class="badge-icon">⚡</span>
             <span class="badge-label" id="badgeSource">Verified: local circuit simulation</span>
           </div>
+          <a href="/recover" class="recover-footer-link" id="linkRecoverGame">Lost a game? Recover it</a>
         </div>
       </main>
 
@@ -570,6 +577,7 @@
       }
 
       sel.addEventListener('change', syncAll);
+      sel.addEventListener('tapefour:modesync', syncAll);
 
       const rOpt = document.getElementById('rankedOption');
       if (rOpt && window.MutationObserver) {
@@ -623,7 +631,7 @@
   </script>
 
   <!-- Unified Configuration for X Layer & TapeOut -->
-  <script src="config.js"></script>
-  <script type="module" src="app.js"></script>
+  <script src="/config.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

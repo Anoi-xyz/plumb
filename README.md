@@ -55,7 +55,7 @@ Every ranked move is validated directly by a **1,479 NAND gate** combinational c
 
 4. **Web Application (`web/`)**:
    * Pure static HTML5, CSS3, and ES modules (zero framework overhead, zero build step).
-   * Published directly from the `web/` folder: `index.html` is the self-contained interactive landing page, and `game.html` is the playable Connect Four game (`game.html#ranked` opens directly into on-chain ranked mode).
+   * Published directly from the `web/` folder with clean URLs: `/` is the self-contained interactive landing page, `/game` is the playable Connect Four game (`/ranked` or `/game#ranked` opens directly into on-chain ranked mode), and `/recover` is the standalone ranked game recovery page.
    * EIP-6963 multi-wallet picker (MetaMask, OKX, Rabby, Zerion, etc.) with explicit gas enforcement and safe disconnect.
    * Truthful verification badges: explicitly indicates whether each move was verified via "local circuit simulation" or "on-chain (TapeOut circuit)".
 
@@ -135,23 +135,24 @@ With smart contracts and processor circuits permanently deployed on X Layer, the
 
 ### 1. Static Web Application (`web/`)
 The front-end is 100% static HTML/CSS/ES modules with zero build step. Publish the `web/` folder to any static host:
-* `index.html`: The interactive 3D landing page introducing the game and the on-chain circuit.
-* `game.html`: The full Connect Four game application. Navigating to `game.html#ranked` directly opens Ranked (On-Chain) mode; plain `game.html` opens casual mode.
+* `/` (`web/index.html`): The interactive 3D landing page introducing the game and the on-chain circuit.
+* `/game` & `/ranked` (`web/game.html`): The full Connect Four game application. Navigating to `/ranked` or `/game#ranked` directly opens Ranked (On-Chain) mode; plain `/game` opens casual mode.
+* `/recover` (`web/recover.html`): Standalone ranked game recovery page for scanning, resuming, or claiming timeouts.
 * `web/config.js` is already wired to the live contract (`0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04`) and public RPC (`https://rpc.xlayer.tech`).
 
-* **Deploy**: Publish the `web/` directory on any static host (Cloudflare Pages, Vercel, Netlify, GitHub Pages, or VPS nginx/caddy).
+* **Deploy**: Publish the `web/` directory on any static host (Vercel config in `web/vercel.json` enables clean URLs and `/ranked`, or deploy to Cloudflare Pages, Netlify, or VPS nginx/caddy).
 * **Local Development Server**:
   ```bash
   npm start
   # or: node serve.js
-  # Serves / as index.html (landing page) and /game.html as game.html
+  # Serves /, /game, /ranked, and /recover (redirecting .html URLs to clean paths)
   ```
 
 ### 2. Autonomous Bot Operator Service (`bot/`)
-The bot operator service listens for `MovePlayed` events on X Layer, computes moves with minimax, and submits `playBotMove`.
-* **Configuration**: Set in `.env`:
+The bot operator service runs a state-driven scan loop every 3 seconds (plus `MovePlayed` event wakeups), computes moves with minimax, and submits `playBotMove`.
+* **Configuration**: Reads from `process.env` first, falling back to a local `.env` file only if present:
   ```ini
-  XLAYER_RPC_URL=https://rpc.xlayer.tech
+  RPC_URLS=https://rpc.xlayer.tech,https://xlayer.drpc.org,https://196.rpc.thirdweb.com
   BOT_OPERATOR_KEY=your_operator_private_key   # Must derive to 0x3318600906c5f72b02be32aad973de8e206add41
   TAPEFOUR_ADDRESS=0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04
   BOT_DIFFICULTY=medium
@@ -163,10 +164,45 @@ The bot operator service listens for `MovePlayed` events on X Layer, computes mo
 * **Production Daemon (PM2 / systemd)**:
   ```bash
   npm install -g pm2
-  pm2 start "npx tsx bot/operator.ts" --name tapefour-operator
+  pm2 start "npm run operator" --name tapefour-operator
   pm2 logs tapefour-operator
   ```
   *Ensure the operator wallet (`0x3318600906c5f72b02be32aad973de8e206add41`) maintains a small OKB balance on X Layer (~0.05 OKB) to pay transaction gas.*
+
+### Run the operator on a host
+To deploy `bot/operator.ts` as an always-on worker on a hosting service (such as Railway or Render):
+
+* **Build / Install**:
+  ```bash
+  npm install --omit=dev
+  ```
+* **Start Command**:
+  ```bash
+  npm run operator
+  ```
+  *(Executes `tsx bot/operator.ts` with `tsx` and `viem` installed in `dependencies`.)*
+* **Environment Variables** (`process.env` is read first; `.env` is not required):
+  * `TAPEFOUR_ADDRESS` *(required)*: `0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04`
+  * `BOT_OPERATOR_KEY` *(required)*: Private key whose address matches `botOperator()` on-chain (`0x3318600906c5f72b02be32aad973de8e206add41`)
+  * `RPC_URLS` *(optional, defaults to `https://rpc.xlayer.tech`)*: Comma-separated X Layer RPC URLs
+  * `BOT_DIFFICULTY` *(optional, defaults to `medium`)*: `easy`, `medium`, or `hard`
+* **Verified Public X Layer RPC Endpoints for `RPC_URLS`** *(each verified live against `eth_chainId == 196`, `eth_blockNumber`, and `rankedFee() == 0.005 OKB` on `0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04`)*:
+  * `https://rpc.xlayer.tech`
+  * `https://xlayer.drpc.org`
+  * `https://196.rpc.thirdweb.com`
+
+  Suggested setting:
+  ```ini
+  RPC_URLS=https://rpc.xlayer.tech,https://xlayer.drpc.org,https://196.rpc.thirdweb.com
+  ```
+* **Log lines showing the operator is healthy**:
+  ```text
+  [operator] Starting state-driven bot operator service [mode: LIVE]
+  [operator] Authorization verified: local key address matches contract botOperator.
+  [operator] State-driven polling active (interval: 3000ms)...
+  [operator] [HEARTBEAT] block=77516073, balance=0.05 OKB, scanned=12, waitingOnBot=0, inFlight=0 (tracked=0, total=12)
+  ```
+* **Graceful Shutdown**: On `SIGTERM` or `SIGINT`, the operator stops scanning immediately, waits up to 10 seconds for any in-flight transaction receipt to settle and log, then exits with code `0`.
 
 ---
 

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#04141a">
+  <title>TapeFour — Recover Ranked Games</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Background Orbs -->
+  <div class="orbs" aria-hidden="true"><i></i><i></i><i></i></div>
+
+  <div class="app-layout recover-layout">
+    <!-- Top Bar -->
+    <header class="top-bar glass">
+      <div class="top-bar-left">
+        <a href="/game#ranked" class="back-link" title="Back to Ranked Game">← Game</a>
+        <h1 class="logo">Tape<span class="logo-accent">Four</span></h1>
+      </div>
+      <div class="top-bar-right">
+        <div class="wallet-control-container">
+          <button id="btnConnectWallet" class="pill pri">Connect Wallet</button>
+          <div class="wallet-menu glass" id="walletMenu" style="display:none">
+            <button class="wallet-menu-item" id="btnCopyAddress">
+              <span class="menu-icon">📋</span> <span id="copyAddressText">Copy address</span>
+            </button>
+            <a class="wallet-menu-item" id="linkViewExplorer" href="#" target="_blank" rel="noopener">
+              <span class="menu-icon">↗</span> View on OKLink
+            </a>
+            <button class="wallet-menu-item" id="btnSwitchWallet">
+              <span class="menu-icon">🔄</span> Switch wallet
+            </button>
+            <div class="wallet-menu-divider"></div>
+            <button class="wallet-menu-item text-danger" id="btnDisconnectWallet">
+              <span class="menu-icon">🔌</span> Disconnect
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Wrong Network Warning Bar -->
+    <div class="network-warning-bar" id="networkWarningBar" style="display:none">
+      <span class="warning-msg" id="networkWarningMsg">⚠️ Wrong Network: Please switch to X Layer (Chain ID 196).</span>
+      <button id="btnSwitchNetwork" class="btn btn-warning-action">Switch to X Layer</button>
+    </div>
+
+    <!-- Recovery Main Card -->
+    <main class="card glass recover-main">
+      <div class="recover-header">
+        <div>
+          <h2 class="panel-title" style="margin-bottom:4px;">Recover Ranked Games</h2>
+          <p class="recover-subtitle" id="recoverStatus">Connect your wallet to scan your ranked games on X Layer.</p>
+        </div>
+        <div class="recover-header-actions">
+          <button id="btnConnectPrompt" class="pill pri" type="button">Choose Wallet</button>
+          <button id="btnScanGames" class="pill" type="button" style="display:none">Rescan Last 200 Games</button>
+        </div>
+      </div>
+
+      <div class="recover-tx-banner" id="recoverTxBanner" style="display:none">
+        <span id="recoverTxMsg">—</span>
+        <a id="recoverTxLink" href="#" target="_blank" rel="noopener" class="tx-hash" style="display:none">—</a>
+      </div>
+
+      <div id="recoverEmpty" class="recover-empty text-muted" style="display:none">
+        No games found for this wallet in the last 200 ranked games on-chain.
+      </div>
+
+      <div class="recover-games-grid" id="recoverGamesList">
+        <!-- Populated dynamically by recover.js -->
+      </div>
+    </main>
+  </div>
+
+  <!-- Wallet Picker Modal (EIP-6963) -->
+  <div class="modal-backdrop" id="walletModal">
+    <div class="modal-card glass wallet-modal-card">
+      <div class="modal-header">
+        <h3 class="modal-title">Connect Wallet</h3>
+        <button class="btn-close" id="btnCloseWalletModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="wallet-modal-desc">Choose the wallet you want to use to scan and recover your TapeFour games.</p>
+        <div class="wallet-list" id="walletList">
+          <!-- Wallet buttons populated dynamically -->
+        </div>
+        <div id="noWalletsMessage" class="no-wallets-msg" style="display:none">
+          <p>No browser wallets detected. Install MetaMask, Rabby, Zerion, or OKX Wallet and reload the page.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/config.js"></script>
+  <script type="module" src="/recover.js"></script>
+</body>
+</html>

@@ -9,11 +9,15 @@
 // 7. 30-second heartbeat logs block, balance, scanned, waitingOnBot, inFlight, and warns loudly below 0.003 OKB
 
 import assert from 'assert';
+import { mkdtempSync, writeFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   BotOperator,
   DEFAULT_RPC_URL,
   LOW_BALANCE_WARNING_WEI,
   parseRpcUrls,
+  resolveOperatorConfig,
   type RpcEndpoint,
 } from '../bot/operator.ts';
 
@@ -391,6 +395,138 @@ async function runTests() {
       'Loud warning logged when operator balance is under 0.003 OKB'
     );
     console.log('  PASS: 30s heartbeat reported all metrics and warned loudly when balance < 0.003 OKB.');
+  }
+
+  // --------------------------------------------------------------------------
+  // TEST 8: Env precedence (process.env first, .env fallback, no .env required, clear errors)
+  // --------------------------------------------------------------------------
+  console.log('Test 8: resolveOperatorConfig process.env precedence and missing variable checks');
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'tapefour-op-test-'));
+    try {
+      const missingDotEnv = join(tmp, 'nonexistent.env');
+      const sampleKey = '0x' + '1'.repeat(64);
+      const sampleFileKey = '0x' + '2'.repeat(64);
+
+      // 8a: No .env file required when process.env provides values
+      const cfgNoFile = resolveOperatorConfig(
+        {
+          TAPEFOUR_ADDRESS: CONTRACT_ADDR,
+          BOT_OPERATOR_KEY: sampleKey,
+        },
+        missingDotEnv
+      );
+      assert.strictEqual(cfgNoFile.contractAddress, CONTRACT_ADDR);
+      assert.strictEqual(cfgNoFile.operatorKey, sampleKey);
+      assert.deepStrictEqual(cfgNoFile.rpcUrls, [DEFAULT_RPC_URL]);
+      assert.strictEqual(cfgNoFile.difficulty, 'medium');
+
+      // 8b: process.env overrides .env file
+      const dotEnvPath = join(tmp, '.env');
+      writeFileSync(
+        dotEnvPath,
+        [
+          'TAPEFOUR_ADDRESS=0x9999999999999999999999999999999999999999',
+          `BOT_OPERATOR_KEY=${sampleFileKey}`,
+          'RPC_URLS=https://from-dotenv.invalid',
+          'BOT_DIFFICULTY=easy',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const cfgOverride = resolveOperatorConfig(
+        {
+          TAPEFOUR_ADDRESS: CONTRACT_ADDR,
+          BOT_OPERATOR_KEY: sampleKey,
+          RPC_URLS: 'https://rpc.xlayer.tech, https://xlayer.drpc.org',
+          BOT_DIFFICULTY: 'hard',
+        },
+        dotEnvPath
+      );
+      assert.strictEqual(cfgOverride.contractAddress, CONTRACT_ADDR);
+      assert.strictEqual(cfgOverride.operatorKey, sampleKey);
+      assert.deepStrictEqual(cfgOverride.rpcUrls, ['https://rpc.xlayer.tech', 'https://xlayer.drpc.org']);
+      assert.strictEqual(cfgOverride.difficulty, 'hard');
+
+      // 8c: .env acts as local fallback when process.env doesn't set vars
+      const cfgFallback = resolveOperatorConfig({}, dotEnvPath);
+      assert.strictEqual(cfgFallback.contractAddress, '0x9999999999999999999999999999999999999999');
+      assert.strictEqual(cfgFallback.operatorKey, sampleFileKey);
+      assert.strictEqual(cfgFallback.difficulty, 'easy');
+
+      // 8d: Missing TAPEFOUR_ADDRESS or BOT_OPERATOR_KEY throws clear error naming variable without key leakage
+      assert.throws(
+        () => resolveOperatorConfig({ BOT_OPERATOR_KEY: sampleKey }, missingDotEnv),
+        (err: any) => err.message.includes('TAPEFOUR_ADDRESS') && !err.message.includes(sampleKey)
+      );
+      assert.throws(
+        () => resolveOperatorConfig({ TAPEFOUR_ADDRESS: CONTRACT_ADDR }, missingDotEnv),
+        (err: any) => err.message.includes('BOT_OPERATOR_KEY')
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+    console.log('  PASS: Env precedence, missing-.env support, and safe missing-var errors verified.');
+  }
+
+  // --------------------------------------------------------------------------
+  // TEST 9: Graceful shutdown (SIGTERM/SIGINT): stop scanning & wait up to 10s for in-flight receipt
+  // --------------------------------------------------------------------------
+  console.log('Test 9: Graceful shutdown stops scanning and waits for in-flight receipt');
+  {
+    const logs: string[] = [];
+    const warns: string[] = [];
+    let releaseReceipt!: () => void;
+    const receiptGate = new Promise<void>((res) => {
+      releaseReceipt = res;
+    });
+    let scanCalls = 0;
+
+    const ep = createMockEndpoint('https://rpc1.test', {
+      readContract: async ({ functionName }) => {
+        if (functionName === 'gameCount') {
+          scanCalls++;
+          return 1n;
+        }
+        if (functionName === 'games') return makeGameTuple(1n, 1, 0);
+        return 0n;
+      },
+      waitForTransactionReceipt: async () => {
+        await receiptGate;
+        return { status: 'success', blockNumber: 555n, gasUsed: 3_600_000n };
+      },
+    });
+
+    const op = new BotOperator({
+      contractAddress: CONTRACT_ADDR,
+      operatorAddress: OPERATOR_ADDR,
+      endpoints: [ep],
+      log: (m) => logs.push(m),
+      warn: (m) => warns.push(m),
+    });
+
+    // Trigger an active move whose receipt hasn't arrived yet
+    const movePromise = op.processBotMove(0n);
+    // Give microtasks a moment so writeContract is dispatched and waitForTransactionReceipt is pending
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(op.inFlight.size, 1, 'Tx is in flight waiting for receipt');
+
+    // Trigger SIGTERM shutdown with generous 2000ms limit; release receipt after 30ms
+    const shutdownPromise = op.shutdown('SIGTERM', 2_000);
+    assert.strictEqual(op.stopped, true, 'Shutdown stops scanning immediately');
+
+    // Subsequent scanState call must be ignored once stopped
+    const callsBefore = scanCalls;
+    await op.scanState();
+    assert.strictEqual(scanCalls, callsBefore, 'scanState does not scan after stop');
+
+    setTimeout(() => releaseReceipt(), 30);
+    await Promise.all([shutdownPromise, movePromise]);
+
+    assert.ok(logs.some(l => l.includes('Received SIGTERM: stopping scan loop')), 'Logs shutdown signal');
+    assert.ok(logs.some(l => l.includes('confirmed on-chain (block=555')), 'Logs receipt confirmation before exit');
+    assert.ok(logs.some(l => l.includes('In-flight transaction receipt wait finished')), 'Logs clean exit after receipt');
+    console.log('  PASS: Graceful shutdown waited for and logged in-flight receipt, and halted scanning.');
   }
 
   console.log('----------------------------------------------------------------------');

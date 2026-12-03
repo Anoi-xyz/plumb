@@ -21,15 +21,38 @@ const MIME_TYPES = {
 let currentPort = Number(process.env.PORT) || 3000;
 
 const server = http.createServer((req, res) => {
-  // Normalize URL (strip query parameters and client fragments)
-  let reqPath = req.url.split('?')[0].split('#')[0];
-  if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
-  if (reqPath === '/game') reqPath = '/game.html';
+  const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+  const rawPath = parsedUrl.pathname;
+  const search = parsedUrl.search || '';
 
-  const filePath = path.join(WEB_DIR, reqPath);
+  // Redirect .html URLs to clean paths
+  if (rawPath === '/index.html') {
+    res.writeHead(301, { Location: `/${search}` });
+    res.end();
+    return;
+  }
+  if (rawPath.endsWith('.html')) {
+    const cleanPath = rawPath.slice(0, -5) || '/';
+    res.writeHead(301, { Location: `${cleanPath}${search}` });
+    res.end();
+    return;
+  }
+  if (rawPath.length > 1 && rawPath.endsWith('/')) {
+    res.writeHead(301, { Location: `${rawPath.replace(/\/+$/, '')}${search}` });
+    res.end();
+    return;
+  }
+
+  let reqPath = rawPath;
+  if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
+  else if (reqPath === '/game' || reqPath === '/ranked') reqPath = '/game.html';
+  else if (reqPath === '/recover') reqPath = '/recover.html';
+
+  const filePath = path.resolve(WEB_DIR, '.' + reqPath);
 
   // Security check: ensure path is within WEB_DIR
-  if (!filePath.startsWith(WEB_DIR)) {
+  const relPath = path.relative(WEB_DIR, filePath);
+  if (relPath.startsWith('..') || path.isAbsolute(relPath)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
