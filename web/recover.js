@@ -280,7 +280,18 @@ export class RecoverController {
     if (this.recoverGamesList) this.recoverGamesList.innerHTML = '';
     if (this.recoverEmpty) this.recoverEmpty.style.display = 'none';
     if (this.networkWarningBar) this.networkWarningBar.style.display = 'none';
-    if (this.recoverStatus) this.recoverStatus.textContent = 'Connect your wallet to scan your ranked games on X Layer.';
+    if (this.recoverStatus) {
+      this.recoverStatus.textContent = 'Connect your wallet to scan your ranked games on X Layer.';
+      this.setStatusState(this.recoverStatus, null);
+    }
+  }
+
+  setStatusState(el, kind = null) {
+    if (!el || !el.classList) return;
+    el.classList.remove('msg-success', 'msg-warning', 'msg-error');
+    if (kind === 'success') el.classList.add('msg-success');
+    else if (kind === 'warning') el.classList.add('msg-warning');
+    else if (kind === 'error') el.classList.add('msg-error');
   }
 
   async checkNetwork() {
@@ -293,7 +304,8 @@ export class RecoverController {
         if (this.networkWarningBar) {
           this.networkWarningBar.style.display = 'flex';
           if (this.networkWarningMsg) {
-            this.networkWarningMsg.textContent = `⚠️ Wrong Network: Connected to chain ${currentChainId}. Switch to X Layer (Chain ID ${expectedChainId}).`;
+            this.networkWarningMsg.textContent = `Wrong Network: Connected to chain ${currentChainId}. Switch to X Layer (Chain ID ${expectedChainId}).`;
+            this.setStatusState(this.networkWarningMsg, 'warning');
           }
         }
         return false;
@@ -352,12 +364,14 @@ export class RecoverController {
       if (this.recoverStatus) {
         const scannedCount = totalGames > scanLimit ? Number(scanLimit) : Number(totalGames);
         this.recoverStatus.textContent = `Scanned ${scannedCount} recent games on-chain — found ${matched.length} game(s) for ${this.walletAddress.slice(0, 6)}…${this.walletAddress.slice(-4)}.`;
+        this.setStatusState(this.recoverStatus, matched.length > 0 ? 'success' : null);
       }
       return matched;
     } catch (err) {
       console.error('scanGames error:', err);
       if (this.recoverStatus) {
         this.recoverStatus.textContent = 'Could not scan games from X Layer right now. Please try again.';
+        this.setStatusState(this.recoverStatus, 'error');
       }
       return [];
     } finally {
@@ -477,10 +491,13 @@ export class RecoverController {
     }
   }
 
-  showTxStatus(msg, txHash = null) {
+  showTxStatus(msg, txHash = null, kind = null) {
     const cfg = getConfig();
     if (this.recoverTxBanner) this.recoverTxBanner.style.display = 'flex';
-    if (this.recoverTxMsg) this.recoverTxMsg.textContent = msg;
+    if (this.recoverTxMsg) {
+      this.recoverTxMsg.textContent = msg;
+      this.setStatusState(this.recoverTxMsg, kind);
+    }
     if (this.recoverTxLink) {
       if (txHash) {
         this.recoverTxLink.style.display = 'inline';
@@ -497,7 +514,7 @@ export class RecoverController {
     if (!this.walletAddress || !cfg.contractAddress) return false;
     const rpcUrl = cfg.rpcUrl || 'https://rpc.xlayer.tech';
 
-    this.showTxStatus(`Simulating ${actionLabel} for Game #${gameId}...`);
+    this.showTxStatus(`Simulating ${actionLabel} for Game #${gameId}...`, null, 'warning');
 
     try {
       const gasLimit = await simulateAndEstimateTx({
@@ -509,33 +526,33 @@ export class RecoverController {
         defaultGasFloor: gasFloor,
       });
 
-      this.showTxStatus(`Confirm ${actionLabel} for Game #${gameId} in your wallet...`);
+      this.showTxStatus(`Confirm ${actionLabel} for Game #${gameId} in your wallet...`, null, 'warning');
       const txHash = await this.wallet.sendTransaction({
         to: cfg.contractAddress,
         data: calldata,
         value: '0x0',
       }, gasLimit);
 
-      this.showTxStatus(`${actionLabel} submitted — waiting for confirmation...`, txHash);
+      this.showTxStatus(`${actionLabel} submitted — waiting for confirmation...`, txHash, 'warning');
       const rc = await waitForReceipt(rpcUrl, txHash);
       if (rc && rc.status && rc.status !== '0x1') {
-        this.showTxStatus(`${actionLabel} reverted on-chain.`, txHash);
+        this.showTxStatus(`${actionLabel} reverted on-chain.`, txHash, 'error');
         return false;
       }
 
       removeSessionKey(cfg.chainId, cfg.contractAddress, this.walletAddress, gameId);
-      this.showTxStatus(`${actionLabel} confirmed for Game #${gameId}!`, txHash);
+      this.showTxStatus(`${actionLabel} confirmed for Game #${gameId}!`, txHash, 'success');
       await this.scanGames();
       return true;
     } catch (err) {
       console.error(`${actionLabel} error:`, err);
       const reason = decodeRevertReason(err);
       if (err.isUserRejection) {
-        this.showTxStatus(`${actionLabel} canceled in wallet.`);
+        this.showTxStatus(`${actionLabel} canceled in wallet.`, null, 'warning');
       } else if (err.isSimulationRevert || err.isSimulationError) {
-        this.showTxStatus(`Cannot ${actionLabel.toLowerCase()} yet: ${reason}`);
+        this.showTxStatus(`Cannot ${actionLabel.toLowerCase()} yet: ${reason}`, null, 'error');
       } else {
-        this.showTxStatus(`Could not complete ${actionLabel.toLowerCase()}. Please try again.`);
+        this.showTxStatus(`Could not complete ${actionLabel.toLowerCase()}. Please try again.`, null, 'error');
       }
       return false;
     }

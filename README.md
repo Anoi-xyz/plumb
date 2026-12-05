@@ -1,9 +1,13 @@
-# TapeFour 🔴🟡
-### Connect Four on TapeOut On-Chain Circuits (X Layer)
+# Plumb
+### Four in a row on TapeOut On-Chain Circuits (X Layer)
 
-TapeFour is an on-chain Connect Four game powered by **TapeOut** custom processor circuits on **X Layer** (Chain ID: `196`). 
+Plumb is an on-chain four-in-a-row game powered by **TapeOut** custom processor circuits on **X Layer** (Chain ID: `196`). 
 
 Every ranked move is validated directly by a **1,479 NAND gate** combinational circuit taped out on-chain. The game features an immutable rules engine, a zero-wallet-friction session key architecture, bot-timeout refund guarantees, and a weekly claim-based prize pool.
+
+## Naming note
+
+Plumb was built under the working name TapeFour. The deployed contracts keep their original names on-chain: the CPU is named 'TapeFour CPU' and the game contract's source is TapeFour.sol. The addresses are unchanged.
 
 ---
 
@@ -11,7 +15,7 @@ Every ranked move is validated directly by a **1,479 NAND gate** combinational c
 
 ```
                                ┌──────────────────────────────────────────────┐
-                               │             TapeFour Contract                │
+                               │           Game Contract (TapeFour.sol)       │
 ┌──────────────┐   Ranked Tx   │  • Escrows 0.005 OKB fee per game            │
 │ Human Player │ ────────────> │  • Registers ephemeral session key address   │
 └──────────────┘               │  • Forwards gas stipend (capped at 0.05 OKB) │
@@ -55,7 +59,7 @@ Every ranked move is validated directly by a **1,479 NAND gate** combinational c
 
 4. **Web Application (`web/`)**:
    * Pure static HTML5, CSS3, and ES modules (zero framework overhead, zero build step).
-   * Published directly from the `web/` folder with clean URLs: `/` is the self-contained interactive landing page, `/game` is the playable Connect Four game (`/ranked` or `/game#ranked` opens directly into on-chain ranked mode), and `/recover` is the standalone ranked game recovery page.
+   * Published directly from the `web/` folder with clean URLs: `/` is the self-contained interactive landing page, `/game` is the playable four-in-a-row game (`/ranked` or `/game#ranked` opens directly into on-chain ranked mode), and `/recover` is the standalone ranked game recovery page.
    * EIP-6963 multi-wallet picker (MetaMask, OKX, Rabby, Zerion, etc.) with explicit gas enforcement and safe disconnect.
    * Truthful verification badges: explicitly indicates whether each move was verified via "local circuit simulation" or "on-chain (TapeOut circuit)".
 
@@ -89,13 +93,13 @@ Each game awards **0.002 OKB** (40% of 0.005 OKB) to the project treasury upon c
 
 ## 🚀 Live Mainnet Deployment (X Layer Chain ID 196)
 
-TapeFour is **live on X Layer mainnet**. Both the custom circuit processor and the TapeFour ranked game contract are fully deployed, verified, and configured:
+Plumb is **live on X Layer mainnet**. Both the custom circuit processor and the ranked game contract (`TapeFour.sol`) are fully deployed, verified, and configured:
 
 | Component | Mainnet Address / ID | Transaction / Block Details |
 | :--- | :--- | :--- |
 | **TapeOut CPU Container** | `0xc849714d70A5c1bE8A456C47c644fe90D5B1625C` | Created in tx `0x74723760...` |
 | **Taped-Out Circuit** | **Circuit ID: `1`** (1,479 NAND Gates) | Minted in `0x481f4dbe...`, Taped out in `0x5446643f...` |
-| **TapeFour Contract** | `0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04` | Deployed at block `76781513` (tx `0x3e9c900e...`) |
+| **Game Contract (`TapeFour.sol`)** | `0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04` | Deployed at block `76781513` (tx `0x3e9c900e...`) |
 | **Project Treasury** | `0xb1c17d49869b79dc8f96e01078cf6799db1b3ccc` | 40% of ranked entry fees |
 | **Bot Operator** | `0x3318600906c5f72b02be32aad973de8e206add41` | Authorized signer for bot moves |
 | **Multicall3 Verification** | 5,000 / 5,000 positions verified | 100% bit-for-bit on-chain match (0 mismatches) |
@@ -135,8 +139,8 @@ With smart contracts and processor circuits permanently deployed on X Layer, the
 
 ### 1. Static Web Application (`web/`)
 The front-end is 100% static HTML/CSS/ES modules with zero build step. Publish the `web/` folder to any static host:
-* `/` (`web/index.html`): The interactive 3D landing page introducing the game and the on-chain circuit.
-* `/game` & `/ranked` (`web/game.html`): The full Connect Four game application. Navigating to `/ranked` or `/game#ranked` directly opens Ranked (On-Chain) mode; plain `/game` opens casual mode.
+* `/` (`web/index.html`): The interactive 3D landing page introducing Plumb and the on-chain circuit.
+* `/game` & `/ranked` (`web/game.html`): The full four-in-a-row game application. Navigating to `/ranked` or `/game#ranked` directly opens Ranked (On-Chain) mode; plain `/game` opens casual mode.
 * `/recover` (`web/recover.html`): Standalone ranked game recovery page for scanning, resuming, or claiming timeouts.
 * `web/config.js` is already wired to the live contract (`0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04`) and public RPC (`https://rpc.xlayer.tech`).
 
@@ -164,8 +168,8 @@ The bot operator service runs a state-driven scan loop every 3 seconds (plus `Mo
 * **Production Daemon (PM2 / systemd)**:
   ```bash
   npm install -g pm2
-  pm2 start "npm run operator" --name tapefour-operator
-  pm2 logs tapefour-operator
+  pm2 start "npm run operator" --name plumb-operator
+  pm2 logs plumb-operator
   ```
   *Ensure the operator wallet (`0x3318600906c5f72b02be32aad973de8e206add41`) maintains a small OKB balance on X Layer (~0.05 OKB) to pay transaction gas.*
 

@@ -94,7 +94,7 @@ export class OnChainEval implements RulesEngine {
   ): Promise<RulesEngineResult> {
     if (!this.processorAddress || this.circuitId === null) {
       throw new Error(
-        'OnChainEval: Connect Four circuit has not been taped out on-chain yet (Phase 3).'
+        'OnChainEval: four-in-a-row circuit has not been taped out on-chain yet (Phase 3).'
       );
     }
 

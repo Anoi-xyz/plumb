@@ -3,20 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <meta name="theme-color" content="#04141a">
-  <title>TapeFour — Connect Four on TapeOut Circuits</title>
+  <meta name="theme-color" content="#000000">
+  <meta name="description" content="Plumb is a four-in-a-row game on X Layer where every move is checked by an on-chain circuit.">
+  <meta property="og:title" content="Plumb: play">
+  <meta property="og:description" content="Plumb is a four-in-a-row game on X Layer where every move is checked by an on-chain circuit.">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary">
+  <title>Plumb: play</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <!-- Background Orbs -->
-  <div class="orbs" aria-hidden="true"><i></i><i></i><i></i></div>
-
   <div class="app-layout">
     <!-- Top Bar -->
     <header class="top-bar glass">
       <div class="top-bar-left">
-        <a href="/" class="back-link" title="TapeFour Home">← Home</a>
-        <h1 class="logo">Tape<span class="logo-accent">Four</span></h1>
+        <a href="/" class="back-link" title="Plumb Home">← Home</a>
+        <h1 class="logo">Plumb</h1>
       </div>
       <div class="top-bar-right">
         <!-- Wallet connect button & account menu (shown only in ranked mode) -->
@@ -24,17 +26,17 @@
           <button id="btnConnectWallet" class="pill pri" style="display:none">Connect Wallet</button>
           <div class="wallet-menu glass" id="walletMenu" style="display:none">
             <button class="wallet-menu-item" id="btnCopyAddress">
-              <span class="menu-icon">📋</span> <span id="copyAddressText">Copy address</span>
+              <span class="menu-icon">□</span> <span id="copyAddressText">Copy address</span>
             </button>
             <a class="wallet-menu-item" id="linkViewExplorer" href="#" target="_blank" rel="noopener">
               <span class="menu-icon">↗</span> View on OKLink
             </a>
             <button class="wallet-menu-item" id="btnSwitchWallet">
-              <span class="menu-icon">🔄</span> Switch wallet
+              <span class="menu-icon">↻</span> Switch wallet
             </button>
             <div class="wallet-menu-divider"></div>
             <button class="wallet-menu-item text-danger" id="btnDisconnectWallet">
-              <span class="menu-icon">🔌</span> Disconnect
+              <span class="menu-icon">×</span> Disconnect
             </button>
           </div>
         </div>
@@ -43,7 +45,7 @@
 
     <!-- Wrong Network Warning Bar (sits directly under top bar) -->
     <div class="network-warning-bar" id="networkWarningBar" style="display:none">
-      <span class="warning-msg" id="networkWarningMsg">⚠️ Wrong Network: TapeFour requires X Layer (Chain ID 196).</span>
+      <span class="warning-msg msg-warning" id="networkWarningMsg">Wrong Network: Plumb requires X Layer (Chain ID 196).</span>
       <button id="btnSwitchNetwork" class="btn btn-warning-action">Switch to X Layer</button>
     </div>
 
@@ -142,7 +144,7 @@
           <span class="chip" id="modeTag"><i></i>Casual Mode</span>
         </div>
 
-        <!-- Viewport-Sized Connect Four Board -->
+        <!-- Viewport-Sized Four-in-a-Row Board -->
         <div class="board-container">
           <!-- Column Drop Indicators -->
           <div class="column-pickers" id="columnPickers">
@@ -163,7 +165,7 @@
           <!-- Board Lock Overlay for Ranked mode when no active game -->
           <div class="board-lock-overlay" id="boardLockOverlay" style="display:none">
             <div class="board-lock-card glass">
-              <div class="lock-icon">🔒</div>
+              <div class="lock-icon">[×]</div>
               <div class="lock-title" id="boardLockTitle">Ranked Game Required</div>
               <p class="lock-desc" id="boardLockDesc">Start or resume a ranked game on X Layer to play.</p>
               <button id="btnLockStartRanked" class="pill pri">Pay & Start</button>
@@ -174,7 +176,7 @@
         <!-- Dynamic Live Verification Banner (Mirrors right panel verification & keeps badgeSource updated) -->
         <div class="stage-footer">
           <div class="verification-badge" id="verificationBadge">
-            <span class="badge-icon">⚡</span>
+            <span class="badge-icon">✓</span>
             <span class="badge-label" id="badgeSource">Verified: local circuit simulation</span>
           </div>
           <a href="/recover" class="recover-footer-link" id="linkRecoverGame">Lost a game? Recover it</a>
@@ -196,7 +198,7 @@
             </div>
             <div class="info-data-row">
               <span class="info-data-label">Circuit Verdict:</span>
-              <span class="info-data-val text-aqua" id="verifyVerdict">Valid Move</span>
+              <span class="info-data-val text-highlight" id="verifyVerdict">Valid Move</span>
             </div>
             <div class="info-data-row">
               <span class="info-data-label">Source:</span>
@@ -211,7 +213,7 @@
         <!-- Card 2: Ranked (Shown only in Ranked mode) -->
         <div class="info-card card glass ranked-panel" id="rankedPanel" style="display:none">
           <div class="info-card-header">
-            <h3 class="info-card-title">🏆 Ranked</h3>
+            <h3 class="info-card-title">Ranked</h3>
             <span class="chip operator-badge checking" id="operatorBadge"><i></i>Operator: checking...</span>
           </div>
           <div class="info-card-body">
@@ -257,7 +259,7 @@
 
             <!-- Bot Timeout Bar & Refund Trigger -->
             <div class="bot-timeout-bar" id="botTimeoutBar" style="display:none">
-              <span id="botTimeoutMsg" class="timeout-msg">⚠️ Bot has taken longer than usual.</span>
+              <span id="botTimeoutMsg" class="timeout-msg msg-warning">Bot has taken longer than usual.</span>
               <button id="btnClaimBotRefund" class="btn btn-warning" style="display:none">Claim 100% Refund (Timeout)</button>
               <button id="btnRefreshGame" class="pill" style="display:none; font-size:12px; padding:4px 10px; margin-top:6px;">Refresh game</button>
             </div>
@@ -270,7 +272,7 @@
               </div>
               <div class="info-data-row" style="margin-bottom:6px;">
                 <span class="info-data-label">Gas Allowance:</span>
-                <span class="info-data-val mono text-aqua" id="sessionKeyBalanceDisplay">—</span>
+                <span class="info-data-val mono text-highlight" id="sessionKeyBalanceDisplay">—</span>
               </div>
               <button id="btnSweepGas" class="pill w-100" style="display:none; margin-bottom:8px; font-size:12px; padding:6px 12px;">Sweep Remaining Gas</button>
               <small class="text-muted" style="display:block; line-height:1.4;">Key stored locally in browser; holds small gas allowance only.</small>
@@ -348,7 +350,7 @@
   <div class="modal-backdrop" id="rankedStartModal">
     <div class="modal-card glass">
       <div class="modal-header">
-        <h3 class="modal-title">🏆 Start Ranked Game</h3>
+        <h3 class="modal-title">Start Ranked Game</h3>
         <button class="btn-close" id="btnCloseRankedModal">&times;</button>
       </div>
       <div class="modal-body">
@@ -366,7 +368,7 @@
           <div class="ranked-fee-breakdown">
             <div class="fee-row"><span>Entry fee:</span> <b id="modalFeeAmt">0.005 OKB</b></div>
             <div class="fee-row"><span>Gas allowance for in-browser moves:</span> <b id="modalGasAllowanceAmt">0.005 OKB (stays in your game key, not a fee)</b></div>
-            <div class="fee-row fee-row-total"><span>Total:</span> <b id="modalTotalAmt" class="text-aqua">0.010 OKB</b></div>
+            <div class="fee-row fee-row-total"><span>Total:</span> <b id="modalTotalAmt" class="text-highlight">0.010 OKB</b></div>
             <div class="fee-row"><span>→ Weekly prize pool:</span> <b>60%</b></div>
             <div class="fee-row"><span>→ Project treasury:</span> <b>40%</b></div>
             <div class="fee-row"><span>Est. move gas:</span> <b>~3.45M gas</b></div>
@@ -426,7 +428,7 @@
   <div class="modal-backdrop" id="disconnectWarningModal">
     <div class="modal-card glass">
       <div class="modal-header">
-        <h3 class="modal-title">⚠️ Active Game Warning</h3>
+        <h3 class="modal-title">! Active Game Warning</h3>
         <button class="btn-close" id="btnCloseDisconnectWarning">&times;</button>
       </div>
       <div class="modal-body">
@@ -446,14 +448,14 @@
   <div class="modal-backdrop" id="insufficientGasModal">
     <div class="modal-card glass">
       <div class="modal-header">
-        <h3 class="modal-title">⚠️ Insufficient Gas in Game Key</h3>
+        <h3 class="modal-title">! Insufficient Gas in Game Key</h3>
         <button class="btn-close" id="btnCloseGasModal">&times;</button>
       </div>
       <div class="modal-body">
         <p>Your in-browser game key has insufficient OKB to pay gas for this move.</p>
         <div class="ranked-fee-breakdown" style="margin: 12px 0;">
           <div class="fee-row"><span>Estimated move gas cost:</span> <b id="gasCostNeeded">~0.0008 OKB</b></div>
-          <div class="fee-row"><span>Game key balance:</span> <b id="gasCurrentBal" class="text-aqua">0.0000 OKB</b></div>
+          <div class="fee-row"><span>Game key balance:</span> <b id="gasCurrentBal" class="text-highlight">0.0000 OKB</b></div>
         </div>
         <p class="text-muted" style="font-size:13px; line-height:1.4;">
           Choose how you would like to proceed with this move:
@@ -470,7 +472,7 @@
   <div class="modal-backdrop" id="activeGameWarningModal">
     <div class="modal-card glass">
       <div class="modal-header">
-        <h3 class="modal-title">⚠️ Active Game In Progress</h3>
+        <h3 class="modal-title">! Active Game In Progress</h3>
         <button class="btn-close" id="btnCloseActiveGameWarning">&times;</button>
       </div>
       <div class="modal-body">
@@ -506,7 +508,7 @@
   <div class="modal-backdrop" id="navNoticeModal">
     <div class="modal-card glass">
       <div class="modal-header">
-        <h3 class="modal-title">ℹ️ Game Saved On-Chain</h3>
+        <h3 class="modal-title">! Game Saved On-Chain</h3>
         <button class="btn-close" id="btnCloseNavNotice">&times;</button>
       </div>
       <div class="modal-body">

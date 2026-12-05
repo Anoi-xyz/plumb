@@ -1,4 +1,4 @@
-// Connect Four Deterministic Minimax Bot with Alpha-Beta Pruning
+// Four-in-a-Row Deterministic Minimax Bot with Alpha-Beta Pruning
 // 3 Difficulty Levels: 'easy', 'medium', 'hard'
 // Strictly deterministic: no Math.random(), fixed column search order [3, 2, 4, 1, 5, 0, 6]
 

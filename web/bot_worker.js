@@ -1,4 +1,4 @@
-// Connect Four Bot Web Worker
+// Plumb Bot Web Worker
 // Performs deterministic minimax search in a background thread
 
 import {

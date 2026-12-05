@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bot/start_operator.sh
-# Production daemon runner for TapeFour Bot Operator service.
+# Production daemon runner for Plumb Bot Operator service.
 # Restarts automatically on crash or RPC timeout.
 
 set -e
@@ -8,7 +8,7 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 ROOT_DIR="$(dirname "$DIR")"
 
-echo "=== TapeFour Bot Operator Startup ==="
+echo "=== Plumb Bot Operator Startup ==="
 echo "Working directory: $ROOT_DIR"
 
 if [ -f "$ROOT_DIR/.env" ]; then

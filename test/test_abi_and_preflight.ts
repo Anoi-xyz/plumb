@@ -97,7 +97,7 @@ function setupMockEnv() {
 
 async function runTests() {
   console.log('='.repeat(70));
-  console.log('Running TapeFour ABI Selector & Preflight Simulation Tests');
+  console.log('Running Plumb ABI Selector & Preflight Simulation Tests');
   console.log('='.repeat(70));
 
   // 1. Read compiled Hardhat artifact

@@ -1,8 +1,8 @@
 @echo off
 REM bot/start_operator.bat
-REM Windows batch script to run TapeFour Bot Operator with auto-restart on crash.
+REM Windows batch script to run Plumb Bot Operator with auto-restart on crash.
 
-echo === TapeFour Bot Operator Startup ===
+echo === Plumb Bot Operator Startup ===
 setlocal enabledelayedexpansion
 
 cd /d "%~dp0\.."

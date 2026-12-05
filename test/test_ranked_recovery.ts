@@ -722,3 +722,71 @@ const { RecoverController } = await import('../web/recover.js');
 
   console.log('✓ Test 6 passed: /ranked opens ranked mode and mode switching syncs URL via history.replaceState');
 }
+
+// =========================================================================
+// TEST 7: Flat B&W state helpers (last-move highlight, delayed/offline badge, status classes)
+// =========================================================================
+{
+  const env = setupEnv({ pathname: '/game', hash: '#ranked' });
+  makeRpcHandler(new Map(), 0n);
+  const app = new ConnectFourApp();
+
+  app.setOperatorBadge('delayed', 'Operator: Delayed...');
+  assert.ok(env.getEl('operatorBadge').className.includes('delayed'), 'Operator badge keeps delayed class');
+  app.setOperatorBadge('offline', 'Operator: Offline');
+  assert.ok(env.getEl('operatorBadge').className.includes('offline'), 'Operator badge sets offline class');
+
+  app.setLastMoveCell(3);
+  assert.equal(app.cellElements[3].classList.contains('last-move'), true, 'Marks cell 3 with last-move');
+  app.setLastMoveCell(10);
+  assert.equal(app.cellElements[3].classList.contains('last-move'), false, 'Clears previous last-move');
+  assert.equal(app.cellElements[10].classList.contains('last-move'), true, 'Marks cell 10 with last-move');
+
+  app.setStatusState(env.getEl('rankedStatusMsg'), 'success');
+  assert.ok(env.getEl('rankedStatusMsg').classList.contains('msg-success'));
+  app.setStatusState(env.getEl('rankedStatusMsg'), 'error');
+  assert.ok(env.getEl('rankedStatusMsg').classList.contains('msg-error'));
+  assert.equal(env.getEl('rankedStatusMsg').classList.contains('msg-success'), false);
+
+  console.log('✓ Test 7 passed: Visual state classes and last-move markers verified');
+}
+
+// =========================================================================
+// TEST 8: Plumb branding, titles, meta tags, and GitHub constant
+// =========================================================================
+{
+  const fs = await import('node:fs');
+  const indexHtml = fs.readFileSync('web/index.html', 'utf8');
+  const gameHtml = fs.readFileSync('web/game.html', 'utf8');
+  const recoverHtml = fs.readFileSync('web/recover.html', 'utf8');
+  const configJs = fs.readFileSync('web/config.js', 'utf8');
+
+  assert.ok(indexHtml.includes('<title>Plumb: four in a row, enforced by a circuit</title>'));
+  assert.ok(indexHtml.includes('Hello, I’m Plumb'));
+  assert.ok(indexHtml.includes('Plumb is four in a row where the rules are a circuit.'));
+  assert.ok(indexHtml.includes('name="description" content="Plumb is a four-in-a-row game on X Layer where every move is checked by an on-chain circuit."'));
+  assert.ok(indexHtml.includes('property="og:type" content="website"'));
+  assert.ok(indexHtml.includes('name="twitter:card" content="summary"'));
+  assert.ok(!indexHtml.includes('og:image') && !indexHtml.includes('twitter:image'));
+
+  assert.ok(gameHtml.includes('<title>Plumb: play</title>'));
+  assert.ok(gameHtml.includes('<h1 class="logo">Plumb</h1>'));
+  assert.ok(gameHtml.includes('name="description" content="Plumb is a four-in-a-row game on X Layer where every move is checked by an on-chain circuit."'));
+  assert.ok(gameHtml.includes('property="og:title" content="Plumb: play"'));
+  assert.ok(gameHtml.includes('property="og:type" content="website"'));
+  assert.ok(gameHtml.includes('name="twitter:card" content="summary"'));
+  assert.ok(!gameHtml.includes('og:image') && !gameHtml.includes('twitter:image'));
+
+  assert.ok(recoverHtml.includes('<title>Plumb: recover a game</title>'));
+  assert.ok(recoverHtml.includes('<h1 class="logo">Plumb</h1>'));
+
+  assert.ok(configJs.includes("const GITHUB_REPO_URL = 'https://github.com/Anoi-xyz/plumb';"));
+
+  for (const [name, html] of [['index.html', indexHtml], ['game.html', gameHtml], ['recover.html', recoverHtml]]) {
+    const visibleOnly = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+    assert.ok(!/connect four/i.test(visibleOnly), `${name} must not contain "Connect Four" in visible text`);
+    assert.ok(!/tapefour/i.test(visibleOnly), `${name} must not contain "TapeFour" in visible text`);
+  }
+
+  console.log('✓ Test 8 passed: Plumb branding, titles, meta tags, and GitHub constant verified');
+}

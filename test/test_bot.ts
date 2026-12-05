@@ -1,4 +1,4 @@
-// Tests for Connect Four Bot:
+// Tests for Plumb four-in-a-row Bot:
 // 1. Bot never plays an illegal move across 1,000 full games.
 // 2. Bot beats a random player at every difficulty level ('easy', 'medium', 'hard').
 // 3. Every bot move passes the circuit rules check.

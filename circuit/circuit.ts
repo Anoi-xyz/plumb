@@ -1,4 +1,4 @@
-// Connect Four Rules Circuit Generator
+// Four-in-a-Row Rules Circuit Generator
 // Optimized: 1,479 NAND gates (< 1,500 target), with the 87 outputs strictly emitted as the last 87 gates
 import { CircuitBuilder } from './builder.ts';
 import { getAllWinningLines } from '../engine/connect4.ts';

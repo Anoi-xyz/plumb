@@ -1,4 +1,4 @@
-// Connect Four Front-End Controller
+// Plumb Front-End Controller
 import {
   COLS,
   ROWS,
@@ -942,13 +942,19 @@ class ConnectFourApp {
 
     // Clear any old status or transaction messages from earlier failed or simulated actions
     if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
-    if (this.rankedTxStatus) this.rankedTxStatus.textContent = '';
+    if (this.rankedTxStatus) {
+      this.rankedTxStatus.textContent = '';
+      this.setStatusState(this.rankedTxStatus, null);
+    }
     if (this.rankedTxLink) {
       this.rankedTxLink.textContent = '—';
       this.rankedTxLink.href = '#';
     }
     if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
-    if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = '';
+    if (this.botTimeoutMsg) {
+      this.botTimeoutMsg.textContent = '';
+      this.setStatusState(this.botTimeoutMsg, null);
+    }
     if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'none';
     if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'none';
     if (this.insufficientGasModal) this.insufficientGasModal.classList.remove('active');
@@ -956,11 +962,13 @@ class ConnectFourApp {
     const settlement = this.formatSettlementSummary(options.feeWei ?? null);
     let stageStatus = 'Game Over';
     let rankedSummary = 'Game Over';
+    let statusKind = null;
 
     if (status === 1) {
       this.highlightWinningLine(0);
-      stageStatus = '🎉 You won';
+      stageStatus = 'You won';
       rankedSummary = `You won. ${settlement}`;
+      statusKind = 'success';
     } else if (status === 2) {
       this.highlightWinningLine(1);
       stageStatus = 'Bot won';
@@ -969,15 +977,20 @@ class ConnectFourApp {
       stageStatus = 'Bot won (forfeit)';
       rankedSummary = `Bot won (forfeit). ${settlement}`;
     } else if (status === 3) {
-      stageStatus = '🤝 Draw — Entry fee refunded';
+      stageStatus = 'Draw — Entry fee refunded';
       rankedSummary = 'Draw. Entry fee refunded.';
+      statusKind = 'warning';
     } else if (status === 5) {
       stageStatus = 'Game voided — Entry fee refunded';
       rankedSummary = 'Game voided. Entry fee refunded.';
+      statusKind = 'warning';
     }
 
     if (this.statusMessage) this.statusMessage.textContent = stageStatus;
-    if (this.rankedStatusMsg) this.rankedStatusMsg.textContent = rankedSummary;
+    if (this.rankedStatusMsg) {
+      this.rankedStatusMsg.textContent = rankedSummary;
+      this.setStatusState(this.rankedStatusMsg, statusKind);
+    }
 
     this.updatePickersAvailability();
     this.updateStatus();
@@ -1003,10 +1016,12 @@ class ConnectFourApp {
       if (currentChainId !== expectedChainId) {
         if (this.networkWarningBar) {
           this.networkWarningBar.style.display = 'flex';
-          this.networkWarningMsg.textContent = `⚠️ Wrong Network: Connected to chain ${currentChainId}. Please switch to X Layer (Chain ID ${expectedChainId}).`;
+          this.networkWarningMsg.textContent = `Wrong Network: Connected to chain ${currentChainId}. Please switch to X Layer (Chain ID ${expectedChainId}).`;
+          this.setStatusState(this.networkWarningMsg, 'warning');
         }
         if (this.gameMode === 'ranked') {
           this.rankedStatusMsg.textContent = 'Wrong network — please switch to X Layer';
+          this.setStatusState(this.rankedStatusMsg, 'error');
         }
         return false;
       } else {
@@ -1031,12 +1046,19 @@ class ConnectFourApp {
     }
   }
 
+  setStatusState(el, kind = null) {
+    if (!el || !el.classList) return;
+    el.classList.remove('msg-success', 'msg-warning', 'msg-error');
+    if (kind === 'success') el.classList.add('msg-success');
+    else if (kind === 'warning') el.classList.add('msg-warning');
+    else if (kind === 'error') el.classList.add('msg-error');
+  }
+
   setOperatorBadge(state, text, showRetry = false) {
     if (!this.operatorBadge) return;
     this.operatorBadge.style.display = 'inline-flex';
 
-    let stateClass = state;
-    if (state === 'delayed') stateClass = 'checking';
+    const stateClass = state || 'unknown';
     this.operatorBadge.className = `chip operator-badge ${stateClass}`;
     this.operatorBadge.innerHTML = `<i></i><span>${text}</span>`;
 
@@ -1394,8 +1416,10 @@ class ConnectFourApp {
     }
 
     this.rankedStatusMsg.textContent = 'Simulating startRanked transaction...';
+    this.setStatusState(this.rankedStatusMsg, 'warning');
     this.rankedTxPanel.style.display = 'flex';
     this.rankedTxStatus.textContent = 'simulating...';
+    this.setStatusState(this.rankedTxStatus, 'warning');
 
     try {
       // 1. Generate new ephemeral session key
@@ -1417,12 +1441,16 @@ class ConnectFourApp {
       );
       this.showTx(txHash);
       this.rankedTxStatus.textContent = 'pending';
+      this.setStatusState(this.rankedTxStatus, 'warning');
       this.rankedStatusMsg.textContent = 'Sending startRanked tx...';
+      this.setStatusState(this.rankedStatusMsg, 'warning');
 
       const rc = await waitForReceipt(txHash);
       if (rc.status !== '0x1') {
         this.rankedStatusMsg.textContent = 'startRanked failed on-chain!';
+        this.setStatusState(this.rankedStatusMsg, 'error');
         this.rankedTxStatus.textContent = 'failed';
+        this.setStatusState(this.rankedTxStatus, 'error');
         return;
       }
 
@@ -1464,8 +1492,10 @@ class ConnectFourApp {
         this.boardLockOverlay.style.display = 'none';
       }
 
-      this.rankedTxStatus.textContent = 'confirmed ✓';
+      this.rankedTxStatus.textContent = 'confirmed';
+      this.setStatusState(this.rankedTxStatus, 'success');
       this.rankedStatusMsg.textContent = `Game #${gameId} started! Your move.`;
+      this.setStatusState(this.rankedStatusMsg, 'success');
 
       // Switch to on-chain rules engine for this game
       if (CFG.processorAddress) {
@@ -1477,13 +1507,19 @@ class ConnectFourApp {
       console.error('startRanked error:', err);
       if (err.isUserRejection) {
         this.rankedStatusMsg.textContent = 'Transaction was canceled in your wallet.';
+        this.setStatusState(this.rankedStatusMsg, 'warning');
         this.rankedTxStatus.textContent = 'canceled';
+        this.setStatusState(this.rankedTxStatus, 'warning');
       } else if (err.isSimulationRevert || err.isSimulationError) {
         this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'start' });
+        this.setStatusState(this.rankedStatusMsg, 'error');
         this.rankedTxStatus.textContent = 'simulation error';
+        this.setStatusState(this.rankedTxStatus, 'error');
       } else {
         this.rankedStatusMsg.textContent = this.translateUserError(err, { isSessionKey: false, action: 'start' });
+        this.setStatusState(this.rankedStatusMsg, 'error');
         this.rankedTxStatus.textContent = 'failed';
+        this.setStatusState(this.rankedTxStatus, 'error');
       }
     }
   }
@@ -1599,7 +1635,9 @@ class ConnectFourApp {
           this.isSubmittingMove = false;
           if (!this.isGameOver) {
             this.rankedStatusMsg.textContent = 'Move rejected on-chain!';
+            this.setStatusState(this.rankedStatusMsg, 'error');
             this.rankedTxStatus.textContent = 'rejected';
+            this.setStatusState(this.rankedTxStatus, 'error');
           }
           return false;
         }
@@ -1609,8 +1647,10 @@ class ConnectFourApp {
           if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
           return true;
         }
-        this.rankedTxStatus.textContent = 'confirmed ✓';
+        this.rankedTxStatus.textContent = 'confirmed';
+        this.setStatusState(this.rankedTxStatus, 'success');
         this.rankedStatusMsg.textContent = 'Move confirmed — waiting for bot...';
+        this.setStatusState(this.rankedStatusMsg, 'success');
         this.watchForBotMove();
         return true;
       } catch (err) {
@@ -1621,6 +1661,7 @@ class ConnectFourApp {
         if (!this.isGameOver) {
           this.rankedStatusMsg.textContent = friendly;
           if (this.isOutOfFundsError(err)) {
+            this.setStatusState(this.rankedStatusMsg, 'warning');
             this.pendingMoveCol = col;
             if (this.gasCurrentBal) {
               this.gasCurrentBal.textContent = `${(Number(this.sessionKeyBalance) / 1e18).toFixed(5)} OKB`;
@@ -1629,8 +1670,11 @@ class ConnectFourApp {
               this.insufficientGasModal.classList.add('active');
             }
             this.rankedTxStatus.textContent = 'awaiting choice';
+            this.setStatusState(this.rankedTxStatus, 'warning');
           } else {
+            this.setStatusState(this.rankedStatusMsg, 'error');
             this.rankedTxStatus.textContent = 'error';
+            this.setStatusState(this.rankedTxStatus, 'error');
           }
         }
         return false;
@@ -1650,7 +1694,9 @@ class ConnectFourApp {
           this.isSubmittingMove = false;
           if (!this.isGameOver) {
             this.rankedStatusMsg.textContent = 'Move rejected on-chain!';
+            this.setStatusState(this.rankedStatusMsg, 'error');
             this.rankedTxStatus.textContent = 'rejected';
+            this.setStatusState(this.rankedTxStatus, 'error');
           }
           return false;
         }
@@ -1659,8 +1705,10 @@ class ConnectFourApp {
           if (this.rankedTxPanel) this.rankedTxPanel.style.display = 'none';
           return true;
         }
-        this.rankedTxStatus.textContent = 'confirmed ✓';
+        this.rankedTxStatus.textContent = 'confirmed';
+        this.setStatusState(this.rankedTxStatus, 'success');
         this.rankedStatusMsg.textContent = 'Move confirmed — waiting for bot...';
+        this.setStatusState(this.rankedStatusMsg, 'success');
         this.watchForBotMove();
         return true;
       } catch (err) {
@@ -1955,8 +2003,11 @@ class ConnectFourApp {
       const lastMove = await this.deriveLastMoveOnResume(BigInt(gameId), decoded.boardA, decoded.boardB, decoded.turn);
       if (lastMove) {
         this.updateVerificationCard(lastMove.col, lastMove.player, 'on-chain');
+        const lastBoard = lastMove.player === 'You' ? decoded.boardA : decoded.boardB;
+        this.setLastMoveCell(this.findTopStoneInCol(lastMove.col, lastBoard));
       } else {
         this.updateVerificationCard(null, null, 'on-chain');
+        this.setLastMoveCell(null);
       }
 
       if (isOwner && decoded.status !== 0) {
@@ -2250,19 +2301,24 @@ class ConnectFourApp {
       const lastMove = await this.deriveLastMoveOnResume(gameId, boardA, boardB, turn);
       if (lastMove) {
         this.updateVerificationCard(lastMove.col, lastMove.player, 'on-chain');
+        const lastBoard = lastMove.player === 'You' ? boardA : boardB;
+        this.setLastMoveCell(this.findTopStoneInCol(lastMove.col, lastBoard));
       } else {
         this.updateVerificationCard(null, null, 'on-chain');
+        this.setLastMoveCell(null);
       }
 
       if (turn === 0) {
         // Human's turn: unlock board
         this.rankedStatusMsg.textContent = `Game #${gameId} resumed! Your turn.`;
+        this.setStatusState(this.rankedStatusMsg, 'success');
         this.updatePickersAvailability();
         this.updateStatus();
         if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
       } else {
         // Bot's turn: show waiting status and start timeout watcher
         this.rankedStatusMsg.textContent = `Game #${gameId} resumed — waiting for bot operator...`;
+        this.setStatusState(this.rankedStatusMsg, 'warning');
         this.updatePickersAvailability();
         this.updateStatus();
 
@@ -2273,9 +2329,15 @@ class ConnectFourApp {
         if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'flex';
         if (elapsed >= timeoutSec) {
           if (this.btnClaimBotRefund) this.btnClaimBotRefund.style.display = 'inline-block';
-          if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = '🚨 Bot operator is offline (10m timeout reached). You can claim your 100% refund!';
+          if (this.botTimeoutMsg) {
+            this.botTimeoutMsg.textContent = 'Bot operator is offline (10m timeout reached). You can claim your 100% refund!';
+            this.setStatusState(this.botTimeoutMsg, 'error');
+          }
         } else {
-          if (this.botTimeoutMsg) this.botTimeoutMsg.textContent = '⏳ Waiting for bot operator move... (Refund available if inactive for 10m)';
+          if (this.botTimeoutMsg) {
+            this.botTimeoutMsg.textContent = 'Waiting for bot operator move... (Refund available if inactive for 10m)';
+            this.setStatusState(this.botTimeoutMsg, 'warning');
+          }
         }
 
         this.watchForBotMove();
@@ -2309,7 +2371,7 @@ class ConnectFourApp {
     for (let i = 0; i < 42; i++) {
       const cell = this.cellElements[i];
       cell.innerHTML = '';
-      cell.classList.remove('winning-cell');
+      cell.classList.remove('winning-cell', 'last-move');
     }
 
     if (!keepRankedState) {
@@ -2351,15 +2413,15 @@ class ConnectFourApp {
     this.turnDot.style.opacity = '1';
     if (this.turn === 0) {
       this.turnDot.classList.add('dot-a');
-      this.statusMessage.textContent = this.isRankedGame ? 'Your turn (Player A)' : "Player A's Turn (Red)";
+      this.statusMessage.textContent = this.isRankedGame ? 'Your turn (Player A)' : "Player A's Turn";
     } else {
       this.turnDot.classList.add('dot-b');
       if (this.gameMode === 'human-vs-bot' || this.isRankedGame) {
         this.statusMessage.textContent = this.isBotThinking
           ? 'Bot is thinking...'
-          : (this.isRankedGame ? 'Waiting for bot operator...' : "Bot's Turn (Yellow)");
+          : (this.isRankedGame ? 'Waiting for bot operator...' : "Bot's Turn");
       } else {
-        this.statusMessage.textContent = "Player B's Turn (Yellow)";
+        this.statusMessage.textContent = "Player B's Turn";
       }
     }
   }
@@ -2457,6 +2519,7 @@ class ConnectFourApp {
 
     // Animate stone drop
     this.renderStone(placedCell, row, currentTurn);
+    this.setLastMoveCell(placedCell);
 
     // Check game over
     if (moveRes.win) {
@@ -2465,8 +2528,8 @@ class ConnectFourApp {
       } else {
         this.isGameOver = true;
         this.highlightWinningLine(currentTurn);
-        const winnerName = currentTurn === 0 ? 'Player A (Red)' : (this.gameMode === 'human-vs-bot' ? 'Bot (Yellow)' : 'Player B (Yellow)');
-        this.statusMessage.textContent = `🎉 ${winnerName} Wins!`;
+        const winnerName = currentTurn === 0 ? 'Player A' : (this.gameMode === 'human-vs-bot' ? 'Bot' : 'Player B');
+        this.statusMessage.textContent = `${winnerName} Wins!`;
         this.updatePickersAvailability();
         this.updateStatus();
       }
@@ -2478,7 +2541,7 @@ class ConnectFourApp {
         await this.finalizeRankedGameOver(3, { fromChain: false });
       } else {
         this.isGameOver = true;
-        this.statusMessage.textContent = '🤝 Game Draw (Board Full)';
+        this.statusMessage.textContent = 'Game Draw (Board Full)';
         this.updatePickersAvailability();
         this.updateStatus();
       }
@@ -2563,16 +2626,20 @@ class ConnectFourApp {
         const elapsed = Date.now() - botTurnStartTime;
         if (elapsed > 20000 && this.botTimeoutBar) {
           this.botTimeoutBar.style.display = 'flex';
-          this.botTimeoutMsg.textContent = '⏳ Bot operator seems delayed or offline. Waiting for move... (Refund available if inactive for 10m)';
+          this.botTimeoutMsg.textContent = 'Bot operator seems delayed or offline. Waiting for move... (Refund available if inactive for 10m)';
+          this.setStatusState(this.botTimeoutMsg, 'warning');
           this.rankedStatusMsg.textContent = 'Bot operator seems offline or slow... waiting for on-chain move.';
+          this.setStatusState(this.rankedStatusMsg, 'warning');
           if (this.operatorBadge) {
             this.setOperatorBadge('delayed', 'Operator: Delayed...');
           }
         }
         if (elapsed >= botTimeoutMs && this.btnClaimBotRefund) {
           this.btnClaimBotRefund.style.display = 'inline-block';
-          this.botTimeoutMsg.textContent = '🚨 Bot operator is offline (10m timeout reached). You can now claim your 100% refund!';
+          this.botTimeoutMsg.textContent = 'Bot operator is offline (10m timeout reached). You can now claim your 100% refund!';
+          this.setStatusState(this.botTimeoutMsg, 'error');
           this.rankedStatusMsg.textContent = 'Operator offline — 100% refund available.';
+          this.setStatusState(this.rankedStatusMsg, 'error');
           if (this.operatorBadge) {
             this.setOperatorBadge('offline', 'Operator: Offline');
           }
@@ -2595,7 +2662,8 @@ class ConnectFourApp {
             // Visible fallback after 30 seconds of failures
             if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'flex';
             if (this.botTimeoutMsg) {
-              this.botTimeoutMsg.textContent = '⚠️ Network or RPC connection issues. Retrying in background...';
+              this.botTimeoutMsg.textContent = 'Network or RPC connection issues. Retrying in background...';
+              this.setStatusState(this.botTimeoutMsg, 'warning');
             }
             if (this.btnRefreshGame) this.btnRefreshGame.style.display = 'inline-block';
           }
@@ -2639,6 +2707,7 @@ class ConnectFourApp {
               const botRow = Math.floor(botCell / 7);
               const botCol = botCell % 7;
               this.renderStone(botCell, botRow, 1);
+              this.setLastMoveCell(botCell);
               this.boardA = newA;
               this.boardB = newB;
               this.moveCount++;
@@ -2660,6 +2729,7 @@ class ConnectFourApp {
             this.turn = 0;
             this.isPollingBotMove = false;
             this.rankedStatusMsg.textContent = 'Bot moved — your turn!';
+            this.setStatusState(this.rankedStatusMsg, 'success');
             if (this.botTimeoutBar) this.botTimeoutBar.style.display = 'none';
             this.updatePickersAvailability();
             this.updateStatus();
@@ -2701,6 +2771,26 @@ class ConnectFourApp {
       }
       this.btnClaimBotRefund.disabled = false;
     }
+  }
+
+  setLastMoveCell(cellIdx) {
+    if (!Array.isArray(this.cellElements)) return;
+    for (const cell of this.cellElements) {
+      if (cell && cell.classList) cell.classList.remove('last-move');
+    }
+    if (cellIdx !== null && cellIdx !== undefined && cellIdx >= 0 && cellIdx < this.cellElements.length) {
+      const target = this.cellElements[cellIdx];
+      if (target && target.classList) target.classList.add('last-move');
+    }
+  }
+
+  findTopStoneInCol(col, board) {
+    if (col === null || col === undefined || col < 0 || col > 6) return null;
+    for (let r = 5; r >= 0; r--) {
+      const idx = cellIndex(col, r);
+      if ((board >> BigInt(idx)) & 1n) return idx;
+    }
+    return null;
   }
 
   renderStone(cellIdx, row, player) {
@@ -2778,7 +2868,7 @@ class ConnectFourApp {
     `;
 
     this.modalOutputBreakdown.innerHTML = `
-      <div class="bit-row"><span>Move Validity:</span> <b style="color:var(--aqua)">${v.valid ? 'VALID (1)' : 'INVALID (0)'}</b> (bit 0)</div>
+      <div class="bit-row"><span>Move Validity:</span> <b style="color:var(--ink)">${v.valid ? 'VALID (1)' : 'INVALID (0)'}</b> (bit 0)</div>
       <div class="bit-row"><span>Mover Win Flag:</span> <b>${v.win ? 'WIN (1)' : 'NO WIN (0)'}</b> (bit 85)</div>
       <div class="bit-row"><span>Board Full (Draw):</span> <b>${v.draw ? 'DRAW (1)' : 'NO (0)'}</b> (bit 86)</div>
       <div class="bit-row"><span>Source:</span> <b>${srcLabel}</b></div>

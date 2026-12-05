@@ -1,4 +1,4 @@
-// Connect Four Reference Engine
+// Four-in-a-Row Reference Engine
 // 7 columns x 6 rows (42 cells)
 // cell index = col + 7 * row, row 0 = bottom row, row 5 = top row
 
@@ -150,7 +150,7 @@ export function applyMove(
   const moverBoard = (turn === 0) ? newBoardA : newBoardB;
   const win = checkWin(moverBoard);
   const full = isBoardFull(newBoardA, newBoardB);
-  // In Connect Four, draw occurs when board is full and no one won on the final move
+  // In four in a row, draw occurs when board is full and no one won on the final move
   const draw = full && !win;
 
   return {

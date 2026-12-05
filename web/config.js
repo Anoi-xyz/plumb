@@ -1,8 +1,13 @@
 // web/config.js
-// TapeFour Web Application Configuration
+// Plumb Web Application Configuration
 // Single source of truth for contract addresses, chain configuration, and game parameters.
 
+const GITHUB_REPO_URL = 'https://github.com/Anoi-xyz/plumb';
+
 window.TAPEFOUR_CONFIG = {
+  // Project repository URL
+  githubUrl: GITHUB_REPO_URL,
+
   // Toggle to true once deployed on X Layer
   rankedEnabled: true,
 
@@ -17,7 +22,7 @@ window.TAPEFOUR_CONFIG = {
   circuitId: 1,
   gateCount: 1479,
 
-  // TapeFour Ranked Game Contract (Deployed on X Layer Mainnet)
+  // Plumb Ranked Game Contract (TapeFour.sol deployed on X Layer Mainnet)
   contractAddress: '0x1c319c3bcb9ed1c35507f029c8e7152ab0590c04',
 
   // Game Economy & Timing Parameters

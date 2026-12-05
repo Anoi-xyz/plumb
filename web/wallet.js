@@ -36,7 +36,7 @@ export function createOkxInstallRow() {
   img.onerror = () => {
     const el = document.createElement('div');
     el.className = 'wallet-icon-fallback';
-    el.innerHTML = '⚡';
+    el.textContent = '◎';
     img.replaceWith(el);
   };
   left.appendChild(img);

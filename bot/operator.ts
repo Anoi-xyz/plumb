@@ -1,5 +1,5 @@
 // bot/operator.ts
-// TapeFour Bot Operator Service
+// Plumb Bot Operator Service
 // State-driven ranked bot operator: scans game state on-chain, computes moves,
 // simulates execution, and submits playBotMove with receipt timeouts, pending nonce
 // recovery, gas bumps, 45s watchdog, RPC rotation, and 30s heartbeat monitoring.

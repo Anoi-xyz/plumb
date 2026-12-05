@@ -1,14 +1,14 @@
 // bot/ecosystem.config.cjs
-// PM2 Process Manager configuration for TapeFour Bot Operator
+// PM2 Process Manager configuration for Plumb Bot Operator
 // Run with:
 //   pm2 start bot/ecosystem.config.cjs
-//   pm2 logs tapefour-operator
+//   pm2 logs plumb-operator
 //   pm2 status
 
 module.exports = {
   apps: [
     {
-      name: 'tapefour-operator',
+      name: 'plumb-operator',
       script: 'npx',
       args: 'tsx bot/operator.ts',
       cwd: './',

@@ -1,4 +1,4 @@
-// Zero-dependency local development server for TapeFour
+// Zero-dependency local development server for Plumb
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -83,7 +83,7 @@ function startServer(port) {
   server.listen(port, '127.0.0.1', () => {
     const address = server.address();
     const actualPort = (address && typeof address === 'object') ? address.port : port;
-    console.log(`TapeFour web server running at http://localhost:${actualPort}/`);
+    console.log(`Plumb web server running at http://localhost:${actualPort}/`);
     console.log(`Serving static files from: ${WEB_DIR}`);
   });
 }

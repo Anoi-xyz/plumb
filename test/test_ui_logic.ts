@@ -113,7 +113,7 @@ async function runUILogicTests() {
   // 3. Draw Detection Test
   console.log('3. Testing Draw Detection (Board Full, No Win)...');
   {
-    // A known Connect Four draw sequence (standard 42-move draw):
+    // A known four-in-a-row draw sequence (standard 42-move draw):
     // Columns sequence:
     // Pattern: alternate columns to avoid 4 in a row
     // Column 0: A B A B A B
