@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // scripts/verify_multicall.ts
-// Post-deploy read-only verification script for Connect Four on X Layer (Chain ID: 196).
+// Post-deploy read-only verification script for four in a row on X Layer (Chain ID: 196).
 // Verifies on-chain netlist byte-identity against scripts/c4_netlist.bin,
 // then evaluates 5,000 positions using canonical Multicall3 against the deployed
 // TapeOut circuit and compares bit-for-bit with the local CircuitSimulator.
@@ -264,7 +264,7 @@ async function main() {
     if (args[i] === '--batch' && args[i + 1]) chunkSize = parseInt(args[i + 1], 10);
   }
 
-  console.log('=== TapeFour Multicall3 Circuit Verification ===\n');
+  console.log('=== Plumb Multicall3 Circuit Verification ===\n');
   console.log(`Processor Address  : ${config.processor}`);
   console.log(`Circuit ID         : ${config.circuitId}`);
   console.log(`Multicall3 Address : ${MULTICALL3_ADDRESS}`);
@@ -272,7 +272,7 @@ async function main() {
   console.log(`Target Count       : ${targetCount.toLocaleString()} positions (chunk size: ${chunkSize})\n`);
 
   // 1. Build local circuit simulator
-  console.log('1. Building local Connect Four circuit...');
+  console.log('1. Building local four-in-a-row circuit...');
   const { builder, outputWires, gateCount } = buildConnectFourCircuit();
   const sim = new CircuitSimulator(88, builder.gates, outputWires);
   console.log(`   ✓ Local simulator initialized (${gateCount} NAND gates)\n`);

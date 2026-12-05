@@ -1,5 +1,5 @@
 // scripts/read_contract.ts
-// Read-only inspection of the deployed TapeFour contract on X Layer mainnet.
+// Read-only inspection of the deployed Plumb ranked contract on X Layer mainnet.
 // Verifies immutable parameters and currentWeek against expected values.
 
 import { readFileSync, existsSync } from 'fs';
@@ -63,7 +63,7 @@ const ABI = parseAbi([
 
 async function main() {
   console.log('='.repeat(70));
-  console.log('TapeFour Contract Read-Only Verification');
+  console.log('Plumb Contract Read-Only Verification');
   console.log('='.repeat(70));
   console.log(`RPC Host:         ${rpcHost}`);
   console.log(`Contract Address: ${contractAddress}`);

@@ -1,8 +1,8 @@
-# Phase 1 Results: Connect Four Rules Circuit & Evaluation
+# Phase 1 Results: Four-in-a-Row Rules Circuit & Evaluation
 
 ## 1. Executive Summary
 
-Phase 1 implemented the combinational Connect Four rules circuit, local execution simulators, verification against the reference engine across millions of moves, exact chain discovery of TapeOut on X Layer, and on-chain evaluation benchmarking.
+Phase 1 implemented the combinational four-in-a-row rules circuit, local execution simulators, verification against the reference engine across millions of moves, exact chain discovery of TapeOut on X Layer, and on-chain evaluation benchmarking.
 
 * **Target Gate Count**: $\le 1,500$ NAND gates (Hard limit: 3,000)
 * **Final Gate Count Achieved**: **1,356 NAND gates** (144 gates below the target)
@@ -18,11 +18,11 @@ To ensure complete clarity and transparency regarding test environments and metr
 
 1. **On-Chain Evaluation Benchmark Target**:
    * The 1,000-position on-chain verification was executed against **Circuit ID 1** on the default processor **CPU 0** (`0x839bdd6fa7a66416a609a735e11de5411b98574e`). Circuit 1 is a verified 4-NAND combinational logic block deployed on X Layer.
-   * **Our Connect Four rules circuit itself has NOT been taped out or evaluated on-chain yet** (per SPEC milestones, the tape-out transaction on X Layer occurs in Phase 3 after fork verification and testing).
+   * **Our four-in-a-row rules circuit itself has NOT been taped out or evaluated on-chain yet** (per SPEC milestones, the tape-out transaction on X Layer occurs in Phase 3 after fork verification and testing).
 
 2. **Gas per Move (Projection vs. Direct Measurement)**:
    * The gas figure of **$\approx 2,750,000$ gas per move** is a **projection** derived from measuring actual execution gas across existing on-chain circuits on X Layer (which scale linearly at $\approx 47,500$ base overhead $+ \approx 1,980 - 2,000$ gas per NAND gate).
-   * Because our 1,356-gate circuit is not yet deployed on-chain, this gas figure is a calculated projection rather than a direct transaction measurement of the Connect Four circuit.
+   * Because our 1,356-gate circuit is not yet deployed on-chain, this gas figure is a calculated projection rather than a direct transaction measurement of the four-in-a-row circuit.
 
 3. **Transistor Minting Costs & Revert Analysis**:
    * On TapeOut, circuits require 1 burned transistor per gate (1,356 transistors for our design).
@@ -110,6 +110,6 @@ By querying the public RPC `https://rpc.xlayer.tech`, the on-chain infrastructur
 ### Recommendation: Keep Per-Move On-Chain Transactions (with Move-List Settlement as Optional Mode)
 
 **Reasoning**:
-1. **Extremely Low Gas Fees on X Layer**: At 0.02 Gwei, a full $2.75\text{M}$ gas `eval` costs less than **\$0.003 USD**. A full 30-move Connect Four game costs under **\$0.10 USD** total on-chain.
+1. **Extremely Low Gas Fees on X Layer**: At 0.02 Gwei, a full $2.75\text{M}$ gas `eval` costs less than **\$0.003 USD**. A full 30-move four-in-a-row game costs under **\$0.10 USD** total on-chain.
 2. **Superior Real-Time UX**: Recording moves on-chain in real-time provides immediate verification badges, tamper-proof spectator observation, and instant forfeit enforcement upon timeout.
 3. **Move-List Settlement Compatibility**: The ranked contract can easily support both: per-move state updates for live ranked matches, and batch move list replay for asynchronous or low-bandwidth games.

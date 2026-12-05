@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // scripts/deploy.ts
-// Hardened Deployment script for TapeFour ranked contract on X Layer (Chain ID: 196).
+// Hardened Deployment script for Plumb ranked contract (TapeFour.sol) on X Layer (Chain ID: 196).
 // Reads DEPLOYER_KEY, TREASURY_ADDRESS, and BOT_OPERATOR_ADDRESS from .env — NEVER prints/echos secrets.
 //
 // Safety Enforcements:
@@ -244,7 +244,7 @@ try {
 }
 
 async function main() {
-  console.log('=== TapeFour Hardened Deployment Script ===\n');
+  console.log('=== Plumb Hardened Deployment Script ===\n');
 
   // 1. On-chain validation of Processor & Netlist (Requirement 3)
   console.log('1. Reading & verifying Processor contract on X Layer...');
@@ -401,7 +401,7 @@ async function main() {
 
   if (DRY) {
     console.log('[DRY RUN] All validation checks passed successfully.');
-    console.log('[DRY RUN] Would deploy TapeFour contract with the constructor arguments above.');
+    console.log('[DRY RUN] Would deploy Plumb ranked contract (TapeFour.sol) with the constructor arguments above.');
     const dryPath = join(__dirname, '../deployments.dryrun.json');
     writeFileSync(dryPath, JSON.stringify({
       network: 'xlayer',
@@ -421,9 +421,9 @@ async function main() {
     return;
   }
 
-  await confirm('Proceed with live deployment of TapeFour contract to X Layer?');
+  await confirm('Proceed with live deployment of Plumb ranked contract to X Layer?');
 
-  console.log('Deploying TapeFour contract...');
+  console.log('Deploying Plumb ranked contract...');
   const hash = await wal.deployContract({
     abi: TAPEFOUR_ABI,
     bytecode: bytecode as `0x${string}`,
@@ -440,7 +440,7 @@ async function main() {
     process.exit(1);
   }
 
-  console.log('\n=== TAPEFOUR DEPLOYED SUCCESSFULLY ===');
+  console.log('\n=== PLUMB CONTRACT DEPLOYED SUCCESSFULLY ===');
   console.log(`Contract Address : ${rc.contractAddress}`);
   console.log(`Block Number     : ${rc.blockNumber}`);
   console.log(`Gas Used         : ${rc.gasUsed}`);

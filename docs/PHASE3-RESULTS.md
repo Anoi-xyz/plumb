@@ -2,8 +2,8 @@
 
 ## 1. Executive Summary
 
-Phase 3 and Phase 3b establish complete end-to-end integration and verification of TapeFour on X Layer (chain ID 196):
-* **On-Chain Circuit Tape-Out**: Successfully deployed our own CPU container via the TapeOut CPU Factory (`0x1f09daefa827f02cbb40967cc91b259763760761`), minted 1,479 NAND transistors, and taped out the Connect Four circuit netlist on an X Layer fork.
+Phase 3 and Phase 3b establish complete end-to-end integration and verification of Plumb on X Layer (chain ID 196):
+* **On-Chain Circuit Tape-Out**: Successfully deployed our own CPU container via the TapeOut CPU Factory (`0x1f09daefa827f02cbb40967cc91b259763760761`), minted 1,479 NAND transistors, and taped out the four-in-a-row circuit netlist on an X Layer fork.
 * **Gate Count**: **1,479 NAND gates** (well under the $\le 1,500$ target and 3,000 hard limit; netlist binary size: 10,353 bytes). All 87 outputs are strictly pinned as the final 87 gates in the netlist to match TapeOut EVM runtime conventions.
 * **Clean Install Verification**: Node modules deleted and cleanly reinstalled from `package-lock.json`. Zero modifications remain in any dependency package.
 * **Circuit Verification**:
@@ -79,7 +79,7 @@ To verify the real taped-out circuit on-chain while avoiding the native Windows 
 ## 5. Contract Tests: Mock vs. Real Circuit (Item 4)
 
 * **24 Unit Tests (`contracts/test/TapeFour.test.js`)**:
-  * Use [`MockProcessor.sol`](file:///c:/Users/HomePC/Documents/tapefour/contracts/contracts/MockProcessor.sol), which implements the Connect Four rules logic directly in Solidity. This allows running 24 fast unit, fuzz, timeout, forfeit, and prize-pool tests in ~6 seconds without executing 3.4M gas per move.
+  * Use [`MockProcessor.sol`](file:///c:/Users/HomePC/Documents/tapefour/contracts/contracts/MockProcessor.sol), which implements the four-in-a-row rules logic directly in Solidity. This allows running 24 fast unit, fuzz, timeout, forfeit, and prize-pool tests in ~6 seconds without executing 3.4M gas per move.
 * **Full Game Against the REAL Circuit (`contracts/test/TapeFour_real.test.js`)**:
   * We created a dedicated test that deploys the real CPU, mints 1,479 transistors, tapes out `c4_netlist.bin` (Circuit ID 1), deploys `TapeFour.sol` bound to this real CPU, and plays a **complete 7-move ranked game from start to human win**:
     * Rounds 1–3: Human plays col 0, Bot plays col 1 (6 moves)

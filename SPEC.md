@@ -1,9 +1,11 @@
-# SPEC: Connect Four on TapeOut (working title: TapeFour)
+# SPEC: Four in a Row on TapeOut (Plumb)
+
+Plumb was built under the working name TapeFour. The deployed contracts keep their original names on-chain: the CPU is named 'TapeFour CPU' and the game contract's source is TapeFour.sol. The addresses are unchanged.
 
 Read this whole file before writing code. Follow "Hard rules" at all times.
 
 ## 1. Goal
-Build a Connect Four game whose rules are enforced by a TapeOut circuit on X Layer, for the
+Build a four-in-a-row game whose rules are enforced by a TapeOut circuit on X Layer, for the
 X Layer TapeOut Accelerate hackathon.
 - Deadline: 7 Dec 2026, 23:59 UTC (provisional; re-check the official page).
 - Must use TapeOut circuits, contracts or on-chain data on X Layer (chain ID 196) and provide
@@ -25,14 +27,14 @@ X Layer TapeOut Accelerate hackathon.
 9. If something is unknown (ABI, fees, gas cost), measure or read it from chain. Do not guess.
 
 ## 3. Game scope
-- Connect Four, 7 columns x 6 rows, standard rules (4 in a row horizontal, vertical or diagonal).
+- Four in a row, 7 columns x 6 rows, standard rules (4 in a row horizontal, vertical or diagonal).
 - v1: human vs bot. Design the game mode as a setting so a two-human mode can be added later.
 - Free casual mode: play the bot, every move checked by free eval(), nothing on-chain.
 - Ranked mode: small fee, every move is an on-chain transaction, result recorded on-chain.
 
 ## 4. Architecture
 1. `engine/` reference engine in JS/TS: board, legal moves, win/draw, used as test oracle.
-2. `circuit/` Connect Four rules circuit (NAND netlist) + generator + tests.
+2. `circuit/` four-in-a-row rules circuit (NAND netlist) + generator + tests.
 3. `bot/` off-chain bot (minimax with alpha-beta, depth configurable, deterministic).
 4. `web/` static front end (relative paths, no external requests except the X Layer RPC,
    so it could also be published on DeWEB later).

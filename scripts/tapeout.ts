@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // scripts/tapeout.ts
-// Hardened Tape-Out script for the Connect Four circuit on X Layer (Chain ID: 196).
+// Hardened Tape-Out script for the four-in-a-row circuit on X Layer (Chain ID: 196).
 // Reads DEPLOYER_KEY from .env — NEVER prints, echos, or commits key values.
 // Handles BEM approvals itself, verifies balances/allowances, asks confirmation before
 // every state-changing transaction, and writes deployments.json ONLY upon confirmed receipt.
@@ -337,7 +337,7 @@ function saveRealDeploymentRecord(entry: Record<string, any>) {
 }
 
 async function main() {
-  console.log('=== TapeFour Hardened Tape-Out Script ===\n');
+  console.log('=== Plumb Hardened Tape-Out Script ===\n');
 
   // 1. Verify RPC connection and Chain ID
   console.log('1. Checking RPC connection & network...');
@@ -368,7 +368,7 @@ async function main() {
   console.log(`   ✓ BEM token address : ${BEM_TOKEN_ADDR}\n`);
 
   // 3. Build circuit & netlist
-  console.log('3. Building Connect Four circuit...');
+  console.log('3. Building four-in-a-row circuit...');
   const { builder, gateCount } = buildConnectFourCircuit();
   const netlistBytes = builder.serialize();
   console.log(`   ✓ Gates             : ${gateCount} NAND gates (target <= 1,500)`);
@@ -755,7 +755,7 @@ async function main() {
   }
 
   console.log(`Action: Submit 1,479-gate netlist to CPU ${cpuAddr} (fee: ${formatEther(tapeoutFee)} OKB)`);
-  await confirm('Proceed with Step 3: Tape out Connect Four rules circuit?');
+  await confirm('Proceed with Step 3: Tape out four-in-a-row rules circuit?');
 
   let circuitId = 1n;
   let tapeoutTxHash = '0x0000000000000000000000000000000000000000000000000000000000000000';
